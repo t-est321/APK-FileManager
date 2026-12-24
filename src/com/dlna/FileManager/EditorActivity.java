@@ -27,6 +27,7 @@ public final class EditorActivity extends Activity {
   private String archiveInner;
   private String ramKey;
   private long ramLen;
+  private boolean ramPinned;
   private EditText editor;
   private TextView gutter;
   private TextView status;
@@ -60,6 +61,7 @@ public final class EditorActivity extends Activity {
     if (ramKey != null && ramKey.length() == 0) {
       ramKey = null;
     }
+    ramPinned = ramKey != null;
     if (archivePath != null && archivePath.length() == 0) {
       archivePath = null;
     }
@@ -273,6 +275,7 @@ public final class EditorActivity extends Activity {
       public void run() {
         try {
           long cap = Math.max(MAX_LOAD, AppSettings.get().openLimit());
+          final long loadedLimit = cap;
           byte[] ram = ZipBrowse.getRam(ramKey);
           final boolean cut;
           String raw;
@@ -319,7 +322,7 @@ public final class EditorActivity extends Activity {
                 }
                 updateStatus();
                 if (cut) {
-                  Ui.toast(EditorActivity.this, "Loaded first " + FileOps.humanSize(MAX_LOAD));
+                  Ui.toast(EditorActivity.this, "Loaded first " + FileOps.humanSize(loadedLimit));
                 }
               } catch (Throwable e) {
                 OpLog.err(EditorActivity.this, "editor show", e);
@@ -653,6 +656,10 @@ public final class EditorActivity extends Activity {
     }
     undo.clear();
     redo.clear();
+    if (ramPinned) {
+      ZipBrowse.unpinRam(ramKey);
+      ramPinned = false;
+    }
     super.onDestroy();
   }
   @Override

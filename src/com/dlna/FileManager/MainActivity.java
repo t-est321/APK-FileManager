@@ -3,6 +3,7 @@ import android.Manifest;
 import android.app.Activity;
 import android.content.ClipData;
 import android.content.ComponentName;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
@@ -19,6 +20,7 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.AbsListView;
 import android.widget.AdapterView;
 import android.widget.BaseAdapter;
 import android.widget.Button;
@@ -29,6 +31,7 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.TextView;
+import java.lang.ref.WeakReference;
 import java.io.File;
 import java.io.IOException;
 import java.text.SimpleDateFormat;
@@ -54,6 +57,7 @@ public final class MainActivity extends Activity {
   private LinearLayout actionsBlock;
   private int accentAtEntry = -1;
   private boolean themeAtEntry = true;
+  private int themeStyleAtEntry = -1;
   private int folderColorAtEntry = 0;
   private EditText search;
   private Button globChip;
@@ -76,13 +80,52 @@ public final class MainActivity extends Activity {
   private static final HashMap<String, int[]> scrollAt = new HashMap<String, int[]>();
   private static final int SCROLL_MAX = 32;
   private int lastTapPos = -1;
-  private int skipSelectPos = -1;
-  private long skipSelectAt = 0L;
   private Handler tapH;
+  private Thread statsWorker;
+  private String pendingExternalRamKey;
   private Runnable tabsFlush;
   private static final class Tab {
     File dir;
     String name;
+  }
+  private static final class StatsTask implements Runnable {
+    private final Context app;
+    private final WeakReference<MainActivity> owner;
+    StatsTask(Context app, MainActivity owner) {
+      this.app = app;
+      this.owner = new WeakReference<MainActivity>(owner);
+    }
+    @Override
+    public void run() {
+      String report;
+      try {
+        report = Stats.build(app);
+      } catch (Exception e) {
+        OpLog.err(app, "stats", e);
+        report = "Statistics failed";
+      }
+      MainActivity activity = owner.get();
+      if (activity != null && !activity.isFinishing() && !activity.isDestroyed()) {
+        activity.runOnUiThread(new StatsResult(owner, report));
+      }
+    }
+  }
+  private static final class StatsResult implements Runnable {
+    private final WeakReference<MainActivity> owner;
+    private final String report;
+    StatsResult(WeakReference<MainActivity> owner, String report) {
+      this.owner = owner;
+      this.report = report;
+    }
+    @Override
+    public void run() {
+      MainActivity activity = owner.get();
+      if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
+        return;
+      }
+      activity.statsWorker = null;
+      Ui.alert(activity, "Statistics", report, true);
+    }
   }
   @Override
   protected void onCreate(Bundle savedInstanceState) {
@@ -115,12 +158,27 @@ public final class MainActivity extends Activity {
     applyChrome();
     refresh();
     handleIncoming(getIntent());
+    showSettingsLoadError();
   }
   @Override
   protected void onNewIntent(Intent intent) {
     super.onNewIntent(intent);
     setIntent(intent);
     handleIncoming(intent);
+  }
+  private void showSettingsLoadError() {
+    final String error = AppSettings.takeLoadError();
+    if (error == null) {
+      return;
+    }
+    tapH.postDelayed(new Runnable() {
+      @Override
+      public void run() {
+        if (!isFinishing()) {
+          Ui.alert(MainActivity.this, "Settings file error", error, true);
+        }
+      }
+    }, 500L);
   }
   private void handleIncoming(Intent intent) {
     if (intent == null) {
@@ -134,6 +192,9 @@ public final class MainActivity extends Activity {
         uri = (Uri) extra;
       }
     }
+    if (uri == null && intent.getClipData() != null && intent.getClipData().getItemCount() > 0) {
+      uri = intent.getClipData().getItemAt(0).getUri();
+    }
     if (uri == null) {
       return;
     }
@@ -145,14 +206,25 @@ public final class MainActivity extends Activity {
     Ui.bg(this, "Loading...", new Runnable() {
       @Override
       public void run() {
-        if ("file".equals(src.getScheme())) {
+        if ("file".equalsIgnoreCase(src.getScheme())) {
           String p = src.getPath();
           if (p != null) {
             final File local = new File(p);
             if (local.isFile()) {
+              final String name = local.getName();
+              final long maxRam = AppSettings.get().incomingLimit();
+              byte[] bytes = Incoming.readFile(local, maxRam);
+              final String key = bytes == null ? null : ZipBrowse.holdRam(name, bytes, maxRam);
               runOnUiThread(new Runnable() {
                 @Override
                 public void run() {
+                  if (key != null && openFromRam(name, key, null, null, maxRam)) {
+                    return;
+                  }
+                  if (key != null && openIncomingRam(name, key)) {
+                    return;
+                  }
+                  ZipBrowse.removeRam(key);
                   openFile(local);
                 }
               });
@@ -161,15 +233,20 @@ public final class MainActivity extends Activity {
           }
         }
         final String name = Incoming.nameOf(MainActivity.this, src);
-        final byte[] ram = Incoming.read(MainActivity.this, src, ZipBrowse.ramLimit());
-        final String key = ram == null ? null : ZipBrowse.holdRam(name, ram);
+        final long maxRam = AppSettings.get().incomingLimit();
+        final byte[] ram = Incoming.read(MainActivity.this, src, maxRam);
+        final String key = ram == null ? null : ZipBrowse.holdRam(name, ram, maxRam);
         if (key != null) {
           runOnUiThread(new Runnable() {
             @Override
             public void run() {
-              if (openFromRam(name, key, null, null)) {
+              if (openFromRam(name, key, null, null, maxRam)) {
                 return;
               }
+              if (openIncomingRam(name, key)) {
+                return;
+              }
+              ZipBrowse.removeRam(key);
               incomingSaveOpen(src);
             }
           });
@@ -178,6 +255,71 @@ public final class MainActivity extends Activity {
         incomingSaveFromBg(src);
       }
     }, null);
+  }
+  private boolean openIncomingRam(final String name, final String key) {
+    if (name == null || name.length() == 0 || key == null || key.length() == 0) {
+      return false;
+    }
+    final Uri uri = InstallProvider.ramUri(key, name);
+    ArrayList<ResolveInfo> all = new ArrayList<ResolveInfo>();
+    HashSet<String> seen = new HashSet<String>();
+    collectViewers(all, seen, uri, FileOps.mime(name));
+    collectViewers(all, seen, uri, "*" + "/" + "*");
+    if (all.isEmpty()) {
+      return false;
+    }
+    final ResolveInfo[] pick = new ResolveInfo[all.size()];
+    String[] labels = new String[all.size()];
+    int[] colors = new int[all.size()];
+    PackageManager pm = getPackageManager();
+    for (int i = 0; i < all.size(); i++) {
+      ResolveInfo ri = all.get(i);
+      pick[i] = ri;
+      CharSequence label = ri.loadLabel(pm);
+      labels[i] = (label != null ? label.toString() : ri.activityInfo.packageName)
+        + "  (" + ri.activityInfo.packageName + ")";
+      colors[i] = Theme.ACCENT;
+    }
+    Ui.menu(this, "Open from RAM", labels, colors, new Ui.OnPick() {
+      @Override
+      public void onPick(int w) {
+        if (w >= 0 && w < pick.length) {
+          launchRamViewer(pick[w], name, uri, key);
+        }
+      }
+    });
+    return true;
+  }
+  private void launchRamViewer(ResolveInfo ri, String name, Uri uri, String ramKey) {
+    String pkg = ri.activityInfo.packageName;
+    String cls = ri.activityInfo.name;
+    String type = FileOps.mime(name);
+    if (!ZipBrowse.pinRam(ramKey)) {
+      Ui.toast(this, "RAM data unavailable");
+      return;
+    }
+    try {
+      grantUriPermission(pkg, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+    } catch (Exception ignored) {}
+    Intent i = new Intent(Intent.ACTION_VIEW);
+    i.setComponent(new ComponentName(pkg, cls));
+    i.setDataAndType(uri, type);
+    i.putExtra(Intent.EXTRA_STREAM, uri);
+    i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+    i.addCategory(Intent.CATEGORY_DEFAULT);
+    if (Build.VERSION.SDK_INT >= 16) {
+      i.setClipData(ClipData.newRawUri(name, uri));
+      i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+    }
+    pendingExternalRamKey = ramKey;
+    try {
+      startActivity(i);
+    } catch (Exception e) {
+      pendingExternalRamKey = null;
+      ZipBrowse.unpinRam(ramKey);
+      Ui.toast(this, "Open failed");
+      OpLog.err(this, "incoming RAM viewer", e);
+    }
   }
   private void incomingSaveOpen(final Uri src) {
     Ui.bg(this, "Loading...", new Runnable() {
@@ -226,7 +368,8 @@ public final class MainActivity extends Activity {
     if (res == RESULT_OK) {
       AppSettings s = AppSettings.get();
       if (accentAtEntry >= 0 && (accentAtEntry != s.accentColor
-          || themeAtEntry != s.darkTheme || folderColorAtEntry != s.folderColor)) {
+          || themeAtEntry != s.darkTheme || themeStyleAtEntry != s.themeStyle
+          || folderColorAtEntry != s.folderColor)) {
         recreate();
         return;
       }
@@ -423,6 +566,7 @@ public final class MainActivity extends Activity {
         AppSettings st = AppSettings.get();
         accentAtEntry = st.accentColor;
         themeAtEntry = st.darkTheme;
+        themeStyleAtEntry = st.themeStyle;
         folderColorAtEntry = st.folderColor;
         startActivityForResult(new Intent(MainActivity.this, SettingsActivity.class), 3);
         return true;
@@ -545,44 +689,49 @@ public final class MainActivity extends Activity {
       }
     };
     listView.setAdapter(adapter);
+    listView.setOnScrollListener(new AbsListView.OnScrollListener() {
+      @Override
+      public void onScrollStateChanged(AbsListView view, int state) {
+        boolean active = state != AbsListView.OnScrollListener.SCROLL_STATE_IDLE;
+        boolean changed = Thumbs.setScrolling(active);
+        if (changed && !active && adapter != null
+            && AppSettings.get().optDeferThumbsDuringScroll) {
+          adapter.notifyDataSetChanged();
+        }
+      }
+      @Override
+      public void onScroll(AbsListView view, int first, int count, int total) {}
+    });
     listView.setOnTouchListener(new View.OnTouchListener() {
-      private final GestureDetector gd = new GestureDetector(MainActivity.this, new GestureDetector.SimpleOnGestureListener() {
+      private final GestureDetector gd = new GestureDetector(MainActivity.this,
+          new GestureDetector.SimpleOnGestureListener() {
         @Override
         public boolean onDown(MotionEvent e) {
           return true;
         }
         @Override
         public boolean onSingleTapUp(MotionEvent e) {
+          lastTapPos = listView.pointToPosition((int) e.getX(), (int) e.getY());
+          return true;
+        }
+        @Override
+        public boolean onSingleTapConfirmed(MotionEvent e) {
           int pos = listView.pointToPosition((int) e.getX(), (int) e.getY());
           if (pos >= 0 && !hitDots(e, pos)) {
-            long now = android.os.SystemClock.uptimeMillis();
-            lastTapPos = pos;
-            final int p = pos;
-            final long t = now;
-            tapH.postDelayed(new Runnable() {
-              @Override
-              public void run() {
-                if (p == skipSelectPos && skipSelectAt >= t) {
-                  return;
-                }
-                handleSingle(p);
-              }
-            }, 75);
+            handleSingle(pos);
           }
+          lastTapPos = -1;
           return true;
         }
         @Override
         public boolean onDoubleTap(MotionEvent e) {
           int pos = listView.pointToPosition((int) e.getX(), (int) e.getY());
-          if (pos < 0) {
-            pos = lastTapPos;
-          }
-          if (pos >= 0 && !hitDots(e, pos)) {
-            long now = android.os.SystemClock.uptimeMillis();
-            skipSelectPos = pos;
-            skipSelectAt = now;
-            lastTapPos = -1;
+          int first = lastTapPos;
+          lastTapPos = -1;
+          if (pos >= 0 && pos == first && !hitDots(e, pos)) {
             handleDouble(pos);
+          } else if (first >= 0 && first < files.size()) {
+            handleSingle(first);
           }
           return true;
         }
@@ -685,6 +834,7 @@ public final class MainActivity extends Activity {
         AppSettings s = AppSettings.get();
         accentAtEntry = s.accentColor;
         themeAtEntry = s.darkTheme;
+        themeStyleAtEntry = s.themeStyle;
         folderColorAtEntry = s.folderColor;
         startActivityForResult(new Intent(MainActivity.this, SettingsActivity.class), 3);
       }
@@ -735,6 +885,15 @@ public final class MainActivity extends Activity {
     Ui.alert(this, "Operation log", text, true);
   }
   private void refresh() {
+    refresh(true);
+  }
+  private void refreshKeepingStats() {
+    refresh(false);
+  }
+  private void refresh(boolean invalidateStats) {
+    if (invalidateStats) {
+      Stats.invalidateAll();
+    }
     labels.clear();
     files.clear();
     hasUp = false;
@@ -816,7 +975,7 @@ public final class MainActivity extends Activity {
       }
       dirPath = ZipBrowse.display(currentDir);
     } else {
-      ZipBrowse.clear();
+      ZipBrowse.clearZipCache();
       File parent = currentDir.getParentFile();
       boolean searching = query.length() > 0;
       if (currentDir.getAbsolutePath().length() > 1 && parent != null && !searching) {
@@ -989,7 +1148,7 @@ public final class MainActivity extends Activity {
     }
     currentDir = dir;
     if (!ZipBrowse.isZipPath(p)) {
-      ZipBrowse.clear();
+      ZipBrowse.clearZipCache();
     }
     if (!MapBrowse.isMapPath(p)) {
       MapBrowse.clear();
@@ -998,18 +1157,13 @@ public final class MainActivity extends Activity {
       tabs.get(tabAt).dir = dir;
     }
     OpLog.info(this, "go " + dir.getAbsolutePath());
-    refresh();
+    refreshKeepingStats();
     rebuildTabs();
     rebuildActions();
     saveTabs();
   }
   private void handleSingle(int pos) {
-    if (pos < 0 || pos >= files.size()) {
-      return;
-    }
-    File f = files.get(pos);
-    if (isUp(pos)) {
-      go(f);
+    if (pos < 0 || pos >= files.size() || isUp(pos)) {
       return;
     }
     toggleSelect(pos);
@@ -1144,9 +1298,9 @@ public final class MainActivity extends Activity {
     openEditor(f, null, null);
   }
   private void openEditor(File f, File zip, String inner) {
-    openEditor(f, zip, inner, null);
+    startActivity(editorIntent(f, zip, inner, null));
   }
-  private void openEditor(File f, File zip, String inner, String ramKey) {
+  private Intent editorIntent(File f, File zip, String inner, String ramKey) {
     Intent i = new Intent(this, EditorActivity.class);
     i.putExtra("path", f.getAbsolutePath());
     if (zip != null && inner != null && inner.length() > 0) {
@@ -1156,27 +1310,47 @@ public final class MainActivity extends Activity {
     if (ramKey != null && ramKey.length() > 0) {
       i.putExtra("ram", ramKey);
     }
-    startActivity(i);
+    return i;
   }
-  private boolean openFromRam(String name, String ramKey, File zip, String inner) {
+  private boolean startRamActivity(Intent intent, String ramKey) {
+    if (!ZipBrowse.pinRam(ramKey)) {
+      return false;
+    }
+    try {
+      startActivity(intent);
+      return true;
+    } catch (Exception e) {
+      ZipBrowse.unpinRam(ramKey);
+      OpLog.err(this, "open RAM", e);
+      return false;
+    }
+  }
+  private boolean openFromRam(String name, String ramKey, File zip, String inner, long maxRam) {
     byte[] ram = ZipBrowse.getRam(ramKey);
-    if (name == null || ramKey == null || ram == null) {
+    if (name == null || ramKey == null || ram == null || maxRam <= 0L || ram.length > maxRam
+        || FileOps.isArchive(name) || MapArch.isMap(name)) {
       return false;
     }
     AppSettings s = AppSettings.get();
-    if (ram.length > s.openLimit()) {
-      return false;
-    }
     if (MdDraw.isMarkdownName(name)) {
-      return false;
+      Intent md = new Intent(this, MdActivity.class);
+      md.putExtra("path", name);
+      md.putExtra("ram", ramKey);
+      return startRamActivity(md, ramKey);
     }
     String ext = FileOps.ext(name);
     if (!s.optNoHtml && ("html".equals(ext) || "htm".equals(ext))) {
-      return false;
+      Intent html = new Intent(this, HtmlActivity.class);
+      html.putExtra("path", name);
+      html.putExtra("ram", ramKey);
+      return startRamActivity(html, ramKey);
     }
     int kind = Media.of(name);
     if (kind == Media.VIDEO || kind == Media.AUDIO) {
-      return false;
+      Intent media = new Intent(this, ViewerActivity.class);
+      media.putExtra("path", name);
+      media.putExtra("ram", ramKey);
+      return startRamActivity(media, ramKey);
     }
     if (kind == Media.IMAGE) {
       if (!s.mediaPreview) {
@@ -1186,14 +1360,12 @@ public final class MainActivity extends Activity {
       i.putExtra("path", name);
       i.putExtra("ram", ramKey);
       i.putExtra("asImage", true);
-      startActivity(i);
-      return true;
+      return startRamActivity(i, ramKey);
     }
     if (!FileOps.extListed(s.extraTextExts, name) && !FileOps.isTextBytes(ram) && !s.openBinary) {
       return false;
     }
-    openEditor(new File(name), zip, inner, ramKey);
-    return true;
+    return startRamActivity(editorIntent(new File(name), zip, inner, ramKey), ramKey);
   }
   private void createEntry(final boolean folder) {
     Ui.input(this, folder ? "New folder name:" : "New file name:", "", new Ui.OnText() {
@@ -1327,47 +1499,106 @@ public final class MainActivity extends Activity {
       new Ui.OnPick() {
         @Override
         public void onPick(int w) {
-          if (w == 1) {
+          if (w < 0 || w > BatchRename.EXTENSION) {
+            return;
+          }
+          if (w == BatchRename.FIND_REPLACE) {
             Ui.input(MainActivity.this, Lang.t("Find"), "", new Ui.OnText() {
               @Override
-              public void on(String find) {
+              public void on(final String find) {
                 Ui.input(MainActivity.this, Lang.t("Replace with"), "", new Ui.OnText() {
                   @Override
                   public void on(String repl) {
-                    batchRename(1, find, repl);
+                    batchRename(BatchRename.FIND_REPLACE, find, repl, false, 0);
                   }
                 });
               }
             });
             return;
           }
+          if (w == BatchRename.PREFIX || w == BatchRename.SUFFIX) {
+            showPrefixSuffixMenu(w);
+            return;
+          }
           final int mode = w;
-          String title = w == 0 ? "New name" : (w == 2 ? "Prefix" : (w == 3 ? "Suffix" : "Extension"));
+          String title = w == BatchRename.REPLACE ? "New name" : "Extension";
           Ui.input(MainActivity.this, Lang.t(title), "", new Ui.OnText() {
             @Override
             public void on(String text) {
-              batchRename(mode, text, "");
+              batchRename(mode, text, "", false, 0);
             }
           });
         }
       });
   }
-  private void batchRename(int mode, String a, String b) {
+  private void showPrefixSuffixMenu(final int mode) {
+    String title = mode == BatchRename.PREFIX ? "Prefix" : "Suffix";
+    Ui.menu(this, Lang.t(title), new String[]{Lang.t("Add symbols"), Lang.t("Delete symbols")},
+      new int[]{Theme.GOOD, Theme.DANGER}, new Ui.OnPick() {
+        @Override
+        public void onPick(int action) {
+          if (action < 0 || action > 1) {
+            return;
+          }
+          if (action == 0) {
+            final String title = mode == BatchRename.PREFIX ? "Prefix symbols to add:" : "Suffix symbols to add:";
+            Ui.input(MainActivity.this, Lang.t(title), "", new Ui.OnText() {
+              @Override
+              public void on(String text) {
+                batchRename(mode, text, "", false, 0);
+              }
+            });
+            return;
+          }
+          final String title = mode == BatchRename.PREFIX ? "Prefix symbols to delete:" : "Suffix symbols to delete:";
+          Ui.input(MainActivity.this, Lang.t(title), "", new Ui.OnText() {
+            @Override
+            public void on(String text) {
+              int count;
+              try {
+                count = Integer.parseInt(text.trim());
+              } catch (Exception e) {
+                Ui.toast(MainActivity.this, Lang.t("Enter a positive whole number"));
+                return;
+              }
+              batchRename(mode, "", "", true, count);
+            }
+          });
+        }
+      });
+  }
+  private void batchRename(int mode, String a, String b, boolean deleteSymbols, int deleteCount) {
     if (a == null) {
       a = "";
     }
     if (b == null) {
       b = "";
     }
-    if (a.indexOf('/') >= 0 || b.indexOf('/') >= 0) {
-      Ui.toast(this, "Invalid name");
+    if (a.indexOf('/') >= 0 || b.indexOf('/') >= 0 || a.indexOf(0) >= 0 || b.indexOf(0) >= 0) {
+      Ui.toast(this, Lang.t("Invalid name"));
       return;
     }
+    if (mode == BatchRename.REPLACE && a.length() == 0) {
+      Ui.toast(this, Lang.t("Enter a new name"));
+      return;
+    }
+    if (mode == BatchRename.FIND_REPLACE && a.length() == 0) {
+      Ui.toast(this, Lang.t("Find text cannot be empty"));
+      return;
+    }
+    if ((mode == BatchRename.PREFIX || mode == BatchRename.SUFFIX) && !deleteSymbols && a.length() == 0) {
+      Ui.toast(this, Lang.t("Enter symbols to add"));
+      return;
+    }
+    if ((mode == BatchRename.PREFIX || mode == BatchRename.SUFFIX) && deleteSymbols && deleteCount <= 0) {
+      Ui.toast(this, Lang.t("Enter a positive whole number"));
+      return;
+    }
+    final ArrayList<File> sources = new ArrayList<File>();
+    final ArrayList<String> names = new ArrayList<String>();
     File[] srcs = selectedFiles();
-    int n = 0;
     int seq = 0;
-    int i;
-    for (i = 0; i < srcs.length; i++) {
+    for (int i = 0; i < srcs.length; i++) {
       File src = srcs[i];
       if (src == null || blocked(src)) {
         continue;
@@ -1377,46 +1608,32 @@ public final class MainActivity extends Activity {
         continue;
       }
       String old = src.getName();
-      String next = batchName(mode, old, a, b, srcs.length, seq);
-      if (next == null || next.length() == 0 || next.equals(old) || next.indexOf('/') >= 0) {
-        continue;
+      if (deleteSymbols && deleteCount > BatchRename.stemLength(old)) {
+        Ui.toast(this, Lang.t("Cannot delete more symbols than the name contains: ") + old);
+        return;
       }
-      seq++;
-      File dst = new File(parent, TrashStore.uniqueName(parent, next));
+      String next = BatchRename.name(mode, old, a, b, srcs.length, seq, deleteSymbols, deleteCount);
+      if (next == null || !BatchRename.validName(next)) {
+        Ui.toast(this, Lang.t("Invalid or too long file name: ") + old);
+        return;
+      }
+      if (!next.equals(old)) {
+        sources.add(src);
+        names.add(next);
+        seq++;
+      }
+    }
+    int renamed = 0;
+    for (int i = 0; i < sources.size(); i++) {
+      File src = sources.get(i);
+      File parent = src.getParentFile();
+      File dst = new File(parent, TrashStore.uniqueName(parent, names.get(i)));
       if (src.renameTo(dst)) {
-        n++;
+        renamed++;
       }
     }
-    Ui.toast(this, "Renamed " + n);
+    Ui.toast(this, "Renamed " + renamed);
     refresh();
-  }
-  private static String batchName(int mode, String old, String a, String b, int total, int seq) {
-    int dot = old.lastIndexOf('.');
-    String stem = dot > 0 ? old.substring(0, dot) : old;
-    String ext = dot > 0 ? old.substring(dot) : "";
-    if (mode == 0) {
-      if (total <= 1) {
-        return a;
-      }
-      return a + "-" + (seq + 1) + ext;
-    }
-    if (mode == 1) {
-      if (a.length() == 0) {
-        return old;
-      }
-      return old.replace(a, b);
-    }
-    if (mode == 2) {
-      return a + old;
-    }
-    if (mode == 3) {
-      return stem + a + ext;
-    }
-    String ne = a;
-    if (ne.startsWith(".")) {
-      ne = ne.substring(1);
-    }
-    return stem + (ne.length() == 0 ? "" : "." + ne);
   }
   private File[] selectedFiles() {
     File[] out = new File[selected.size()];
@@ -1791,15 +2008,13 @@ public final class MainActivity extends Activity {
       it.add("Share");
       col.add(Integer.valueOf(Theme.ACCENT));
     }
-    if (!f.isDirectory() && !ZipBrowse.isDir(f)) {
+    if (!FileOps.looksLikeDir(f)) {
       it.add("Open as...");
       col.add(Integer.valueOf(Theme.ACCENT));
       it.add("Open as image");
       col.add(Integer.valueOf(Theme.TEXT));
       it.add("Open as archive");
       col.add(Integer.valueOf(Theme.GOOD));
-    }
-    if (Media.of(f.getName()) == Media.IMAGE && !ZipBrowse.isDir(f)) {
       it.add("Open as text");
       col.add(Integer.valueOf(Theme.TEXT));
     }
@@ -1887,14 +2102,7 @@ public final class MainActivity extends Activity {
     } else if ("Open as archive".equals(cmd)) {
       openAsArchive(f);
     } else if ("Open as text".equals(cmd)) {
-      if (ZipBrowse.isZipPath(f.getAbsolutePath())) {
-        File out = materialize(f);
-        if (out != null) {
-          openEditor(out, ZipBrowse.zipOf(f.getAbsolutePath()), ZipBrowse.innerOf(f.getAbsolutePath()));
-        }
-      } else {
-        openEditor(f);
-      }
+      openAsText(f);
     } else if ("Copy to...".equals(cmd)) {
       copyArchiveTo(f);
     } else if ("Browse archive".equals(cmd)) {
@@ -1957,44 +2165,100 @@ public final class MainActivity extends Activity {
       }
     }
   }
-  private void shareItem(File src) {
-    File f = src;
-    if (ZipBrowse.isZipPath(src.getAbsolutePath())) {
-      f = materialize(src);
+  private static final class ShareData {
+    final File file;
+    final Uri uri;
+    ShareData(File file, Uri uri) {
+      this.file = file;
+      this.uri = uri;
     }
-    if (f == null) {
+  }
+  private void shareItem(File src) {
+    shareItems(new File[]{src});
+  }
+  private void shareItems(File[] srcs) {
+    if (srcs == null || srcs.length == 0) {
       Ui.toast(this, "Share failed");
       return;
     }
-    if (f.isDirectory()) {
-      File zip = new File(AppSettings.openAsDir(this), f.getName() + ".zip");
-      try {
-        FileOps.zipTo(new File[]{f}, zip);
-        f = zip;
-      } catch (Exception e) {
-        Ui.toast(this, "Share folder failed");
-        return;
+    ArrayList<File> sendFiles = new ArrayList<File>();
+    ArrayList<Uri> uris = new ArrayList<Uri>();
+    String mime = null;
+    for (int i = 0; i < srcs.length; i++) {
+      File f = materialize(srcs[i]);
+      if (f == null) {
+        continue;
+      }
+      if (f.isDirectory()) {
+        File dir = AppSettings.openAsDir(this);
+        dir.mkdirs();
+        File zip = new File(dir, TrashStore.uniqueName(dir, f.getName() + ".zip"));
+        try {
+          FileOps.zipTo(new File[]{f}, zip);
+          f = zip;
+        } catch (Exception e) {
+          OpLog.err(this, "share folder", e);
+          continue;
+        }
+      }
+      if (!f.isFile()) {
+        continue;
+      }
+      ShareData data = shareData(f);
+      if (data == null) {
+        continue;
+      }
+      sendFiles.add(data.file);
+      uris.add(data.uri);
+      String type = FileOps.mime(f.getName());
+      if (mime == null) {
+        mime = type;
+      } else if (!mime.equals(type)) {
+        mime = "*" + "/" + "*";
       }
     }
-    if (!f.isFile()) {
+    if (uris.size() == 0) {
       Ui.toast(this, "Share failed");
       return;
     }
-    File send = shareCopy(f);
-    Uri uri = InstallProvider.uriFor(send);
-    Intent i = new Intent(Intent.ACTION_SEND);
-    i.setType(FileOps.mime(send.getName()));
-    i.putExtra(Intent.EXTRA_STREAM, uri);
+    Intent i = new Intent(uris.size() == 1 ? Intent.ACTION_SEND : Intent.ACTION_SEND_MULTIPLE);
+    i.setType(mime == null ? "*" + "/" + "*" : mime);
+    if (uris.size() == 1) {
+      i.putExtra(Intent.EXTRA_STREAM, uris.get(0));
+    } else {
+      i.putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris);
+    }
     i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
     if (Build.VERSION.SDK_INT >= 16) {
-      i.setClipData(ClipData.newRawUri(send.getName(), uri));
-      i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+      ClipData clip = ClipData.newRawUri(sendFiles.get(0).getName(), uris.get(0));
+      for (int iAt = 1; iAt < uris.size(); iAt++) {
+        clip.addItem(new ClipData.Item(uris.get(iAt)));
+      }
+      i.setClipData(clip);
     }
     try {
       startActivity(Intent.createChooser(i, "Share"));
     } catch (Exception e) {
       Ui.toast(this, "Share failed");
     }
+  }
+  private ShareData shareData(File f) {
+    long max = AppSettings.get().openAsLimit();
+    int kind = Media.of(f.getName());
+    if (kind != Media.VIDEO && kind != Media.AUDIO) {
+      byte[] bytes = Incoming.readFile(f, max);
+      if (bytes != null) {
+        String key = ZipBrowse.holdRam("OpenAs:" + f.getName(), bytes, max);
+        if (key != null) {
+          return new ShareData(f, InstallProvider.ramUri(key, f.getName()));
+        }
+      }
+    }
+    File copy = shareCopy(f);
+    if (copy == null || !copy.isFile()) {
+      return null;
+    }
+    return new ShareData(copy, InstallProvider.uriFor(copy));
   }
   private void openAsImage(File src) {
     if (ZipBrowse.isZipPath(src.getAbsolutePath())) {
@@ -2003,7 +2267,8 @@ public final class MainActivity extends Activity {
       byte[] ram = ZipBrowse.viewBytes(zip, inner);
       if (ram != null) {
         String name = new File(inner).getName();
-        if (openFromRam(name, ZipBrowse.ramKey(zip, inner), zip, inner)) {
+        if (openFromRam(name, ZipBrowse.ramKey(zip, inner), zip, inner,
+            AppSettings.get().zipOpenLimit())) {
           return;
         }
       }
@@ -2035,9 +2300,43 @@ public final class MainActivity extends Activity {
     Ui.toast(this, "Marked");
     rebuildMarks();
   }
+  private void openAsText(File src) {
+    if (src == null || FileOps.looksLikeDir(src)) {
+      Ui.toast(this, "Cannot open as text");
+      return;
+    }
+    String path = src.getAbsolutePath();
+    File out = materialize(src);
+    if (out == null || !out.isFile()) {
+      Ui.toast(this, "Cannot open as text");
+      return;
+    }
+    if (ZipBrowse.isZipPath(path)) {
+      openEditor(out, ZipBrowse.zipOf(path), ZipBrowse.innerOf(path));
+    } else if (MapBrowse.isMapPath(path)) {
+      openEditor(out, MapBrowse.mapOf(path), MapBrowse.innerOf(path));
+    } else {
+      openEditor(out);
+    }
+  }
   private File materialize(File f) {
-    if (ZipBrowse.isZipPath(f.getAbsolutePath())) {
+    if (f == null) {
+      return null;
+    }
+    String path = f.getAbsolutePath();
+    if (ZipBrowse.isZipPath(path)) {
       return extractZipToFile(f);
+    }
+    if (MapBrowse.isMapPath(path)) {
+      if (MapBrowse.isDir(f)) {
+        return null;
+      }
+      try {
+        return MapBrowse.materialize(f, AppSettings.zipOpenDir(this));
+      } catch (Exception e) {
+        OpLog.err(this, "materialize map entry", e);
+        return null;
+      }
     }
     return f;
   }
@@ -2047,8 +2346,13 @@ public final class MainActivity extends Activity {
       Ui.toast(this, "Open as failed");
       return;
     }
-    File share = shareCopy(f);
-    final Uri uri = InstallProvider.uriFor(share);
+    ShareData data = shareData(f);
+    if (data == null) {
+      Ui.toast(this, "Open as failed");
+      return;
+    }
+    File share = data.file;
+    final Uri uri = data.uri;
     String mime = FileOps.mime(share.getName());
     ArrayList<ResolveInfo> all = new ArrayList<ResolveInfo>();
     HashSet<String> seen = new HashSet<String>();
@@ -2086,21 +2390,8 @@ public final class MainActivity extends Activity {
   }
   private File shareCopy(File f) {
     File dir = AppSettings.openAsDir(this);
-    if (f.isDirectory()) {
-      dir.mkdirs();
-      File dst = new File(dir, f.getName());
-      if (dst.getAbsolutePath().equals(f.getAbsolutePath())) {
-        return f;
-      }
-      try {
-        FileOps.copyRec(f, dst);
-        return dst;
-      } catch (Exception e) {
-        return f;
-      }
-    }
     try {
-      return FileOps.copyFileDedup(f, dir);
+      return FileOps.copyFileUnique(f, dir);
     } catch (Exception e) {
       return f;
     }
@@ -2172,7 +2463,7 @@ public final class MainActivity extends Activity {
       File dst = f;
       if (f.isFile()) {
         try {
-          dst = FileOps.copyFileDedup(f, dir);
+          dst = FileOps.copyFileUnique(f, dir);
         } catch (IOException e) {
           dst = f;
         }
@@ -2192,6 +2483,9 @@ public final class MainActivity extends Activity {
       Ui.toast(this, "Install failed");
     }
   }
+  private static String infoSize(long bytes) {
+    return FileOps.sizeWithBytes(bytes);
+  }
   private void showInfo(File f) {
     if (selected.size() > 1 && selected.contains(f.getAbsolutePath())) {
       showInfoMany(selectedFiles());
@@ -2209,16 +2503,14 @@ public final class MainActivity extends Activity {
         MapBrowse.Node mn = zn == null ? MapBrowse.meta(f.getAbsolutePath()) : null;
         long sz = zn != null ? zn.size : (mn != null ? mn.size : 0L);
         sb.append("Archive entry\n");
-        sb.append("Size: ").append(FileOps.humanSize(sz)).append('\n');
-        appendMem(sb);
+        sb.append("Size: ").append(infoSize(sz)).append('\n');
         Ui.alert(this, f.getName(), sb.toString(), true);
         return;
       }
-      sb.append("Size: ").append(FileOps.humanSize(f.length())).append('\n');
+      sb.append("Size: ").append(infoSize(f.length())).append('\n');
       sb.append("Modified: ").append(fmt.format(new Date(f.lastModified()))).append('\n');
       sb.append("Readable: ").append(f.canRead() ? "yes" : "no").append('\n');
       sb.append("Writable: ").append(f.canWrite() ? "yes" : "no");
-      appendMem(sb);
       if (AppSettings.get().optNoSha256) {
         Ui.alert(this, f.getName(), sb.toString(), true);
         return;
@@ -2257,24 +2549,36 @@ public final class MainActivity extends Activity {
         sb.append("Path: ").append(target.getAbsolutePath()).append('\n');
         if (ZipBrowse.isZipPath(target.getAbsolutePath())) {
           ZipBrowse.Node zn = ZipBrowse.meta(target.getAbsolutePath());
-          sb.append("Archive entry\n");
-          if (zn != null) {
-            sb.append("Size: ").append(FileOps.humanSize(zn.size)).append('\n');
+          if (zn != null && !zn.dir) {
+            sb.append("Archive entry\n");
+            sb.append("Size: ").append(infoSize(zn.size)).append('\n');
+            sb.append("Time: ").append(System.currentTimeMillis() - t0).append(" ms");
+            out[0] = sb.toString();
+            return;
           }
-          sb.append("Time: ").append(System.currentTimeMillis() - t0).append(" ms");
-          appendMem(sb);
-          out[0] = sb.toString();
-          return;
         }
         Stats.FolderScan sc = Stats.scan(target);
-        sb.append("Size: ").append(FileOps.humanSize(sc.size)).append('\n');
+        sb.append("Size (depth ").append(AppSettings.get().folderScanDepth()).append("): ")
+          .append(infoSize(sc.size)).append('\n');
+        if (!sc.complete) {
+          sb.append("Scan: incomplete\n");
+        } else if (sc.cached) {
+          sb.append("Scan: cached\n");
+        }
         sb.append("Files: ").append(sc.files).append('\n');
         sb.append("Folders: ").append(sc.dirs).append('\n');
-        sb.append("Readable: ").append(target.canRead() ? "yes" : "no").append('\n');
-        sb.append("Writable: ").append(target.canWrite() ? "yes" : "no").append('\n');
-        sb.append("Listable: ").append(FileOps.canList(target) ? "yes" : "no").append('\n');
+        if (ZipBrowse.isZipPath(target.getAbsolutePath())) {
+          File archive = ZipBrowse.zipOf(target.getAbsolutePath());
+          sb.append("Archive readable: ").append(archive.canRead() ? "yes" : "no").append('\n');
+        } else if (MapBrowse.isMapPath(target.getAbsolutePath())) {
+          File archive = MapBrowse.mapOf(target.getAbsolutePath());
+          sb.append("Archive readable: ").append(archive.canRead() ? "yes" : "no").append('\n');
+        } else {
+          sb.append("Readable: ").append(target.canRead() ? "yes" : "no").append('\n');
+          sb.append("Writable: ").append(target.canWrite() ? "yes" : "no").append('\n');
+          sb.append("Listable: ").append(FileOps.canList(target) ? "yes" : "no").append('\n');
+        }
         sb.append("Time: ").append(sc.ms).append(" ms");
-        appendMem(sb);
         out[0] = sb.toString();
       }
     }, new Runnable() {
@@ -2284,32 +2588,33 @@ public final class MainActivity extends Activity {
       }
     });
   }
-  private static void appendMem(StringBuilder sb) {
-    if (AppSettings.get().optNoHeap) {
-      return;
-    }
-    sb.append('\n').append(Stats.memLine());
-  }
   private void showInfoMany(final File[] srcs) {
     final String[] out = new String[1];
+    final int selectedCount = srcs == null ? 0 : srcs.length;
     Ui.bg(this, "Calculating...", new Runnable() {
       @Override
       public void run() {
         long t0 = System.currentTimeMillis();
         File[] list = FileOps.pruneNested(srcs);
-        FileOps.Tally t = FileOps.tallyAll(list);
+        Stats.FolderScan t = Stats.scanMany(list);
         StringBuilder sb = new StringBuilder();
         sb.append("Selected ").append(list.length).append(" items\n");
         sb.append("Files: ").append(t.files).append('\n');
         sb.append("Folders: ").append(t.dirs).append('\n');
-        sb.append("Size: ").append(FileOps.humanSize(t.bytes)).append('\n');
+        sb.append("Size (depth ").append(AppSettings.get().folderScanDepth()).append("): ")
+          .append(infoSize(t.size)).append('\n');
+        if (!t.complete) {
+          sb.append("Scan: incomplete\n");
+        } else if (t.cached) {
+          sb.append("Scan: cached\n");
+        }
         sb.append("Time: ").append(System.currentTimeMillis() - t0).append(" ms");
         out[0] = sb.toString();
       }
     }, new Runnable() {
       @Override
       public void run() {
-        Ui.alert(MainActivity.this, selected.size() + " items", out[0] == null ? "" : out[0], true);
+        Ui.alert(MainActivity.this, selectedCount + " items", out[0] == null ? "" : out[0], true);
       }
     });
   }
@@ -2381,7 +2686,8 @@ public final class MainActivity extends Activity {
     byte[] ram = ZipBrowse.viewBytes(zip, inner);
     if (ram != null) {
       String name = new File(inner).getName();
-      if (openFromRam(name, ZipBrowse.ramKey(zip, inner), zip, inner)) {
+      if (openFromRam(name, ZipBrowse.ramKey(zip, inner), zip, inner,
+          AppSettings.get().zipOpenLimit())) {
         return;
       }
     }
@@ -2884,21 +3190,12 @@ public final class MainActivity extends Activity {
     });
   }
   private void showStats() {
-    Ui.bg(this, "Stats...", new Runnable() {
-      @Override
-      public void run() {
-        final String t = Stats.build(MainActivity.this);
-        runOnUiThread(new Runnable() {
-          @Override
-          public void run() {
-            if (isFinishing()) {
-              return;
-            }
-            Ui.alert(MainActivity.this, "Statistics", t, true);
-          }
-        });
-      }
-    }, null);
+    if (statsWorker != null && statsWorker.isAlive()) {
+      return;
+    }
+    statsWorker = new Thread(new StatsTask(getApplicationContext(), this), "fm-stats");
+    statsWorker.setDaemon(true);
+    statsWorker.start();
   }
   private void applyKeepScreenOn() {
     if (listView != null) {
@@ -3043,7 +3340,7 @@ public final class MainActivity extends Activity {
             t.dir = new File(path);
             if (idx == tabAt) {
               currentDir = t.dir;
-              refresh();
+              refreshKeepingStats();
             }
             rebuildTabs();
             saveTabs();
@@ -3079,7 +3376,7 @@ public final class MainActivity extends Activity {
     tabAt = idx;
     File d = tabs.get(tabAt).dir;
     currentDir = d != null ? d : Environment.getExternalStorageDirectory();
-    refresh();
+    refreshKeepingStats();
     rebuildTabs();
   }
   private void askCloseTab(final int idx) {
@@ -3115,7 +3412,7 @@ public final class MainActivity extends Activity {
     }
     File d = tabs.get(tabAt).dir;
     currentDir = d != null ? d : Environment.getExternalStorageDirectory();
-    refresh();
+    refreshKeepingStats();
     rebuildTabs();
     saveTabs();
   }
@@ -3340,6 +3637,14 @@ public final class MainActivity extends Activity {
     writeTabsNow();
   }
   @Override
+  protected void onResume() {
+    super.onResume();
+    if (pendingExternalRamKey != null) {
+      ZipBrowse.unpinRam(pendingExternalRamKey);
+      pendingExternalRamKey = null;
+    }
+  }
+  @Override
   protected void onPause() {
     flushTabs();
     super.onPause();
@@ -3347,11 +3652,18 @@ public final class MainActivity extends Activity {
   @Override
   protected void onDestroy() {
     flushTabs();
+    if (pendingExternalRamKey != null) {
+      ZipBrowse.unpinRam(pendingExternalRamKey);
+      pendingExternalRamKey = null;
+    }
+    if (statsWorker != null) {
+      statsWorker.interrupt();
+      statsWorker = null;
+    }
     Ui.dismissOpen(this);
     if (listView != null) {
       listView.setAdapter(null);
     }
-    ZipBrowse.clear();
     MapBrowse.clear();
     Thumbs.clear();
     Icons.clear();

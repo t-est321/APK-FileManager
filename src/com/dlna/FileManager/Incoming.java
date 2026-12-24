@@ -16,51 +16,59 @@ final class Incoming {
     }
     return name.replace('\\', '_').replace('/', '_');
   }
-  static byte[] read(Context c, Uri uri, int max) {
-    if (c == null || uri == null || max <= 0) {
-      return null;
-    }
-    int kind = Media.of(nameOf(c, uri));
-    if (kind == Media.VIDEO || kind == Media.AUDIO) {
+  static byte[] read(Context c, Uri uri, long max) {
+    if (c == null || uri == null || max <= 0L) {
       return null;
     }
     InputStream in = null;
     try {
       String scheme = uri.getScheme();
-      if ("file".equals(scheme)) {
+      if ("file".equalsIgnoreCase(scheme)) {
         String p = uri.getPath();
-        if (p == null) {
-          return null;
-        }
-        File src = new File(p);
-        if (!src.isFile() || src.length() > max) {
-          return null;
-        }
-        in = new FileInputStream(src);
-      } else {
-        in = c.getContentResolver().openInputStream(uri);
+        return p == null ? null : readFile(new File(p), max);
       }
-      if (in == null) {
-        return null;
-      }
-      java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
-      byte[] buf = new byte[16384];
-      int n;
-      int total = 0;
-      while ((n = in.read(buf)) > 0) {
-        total += n;
-        if (total > max) {
-          return null;
-        }
-        bo.write(buf, 0, n);
-      }
-      return bo.toByteArray();
+      in = c.getContentResolver().openInputStream(uri);
+      return readLimited(in, max);
     } catch (Exception e) {
       OpLog.err(c, "incoming ram", e);
       return null;
     } finally {
       closeQuiet(in);
     }
+  }
+  static byte[] readFile(File src, long max) {
+    if (src == null || !src.isFile() || max <= 0L || src.length() > max) {
+      return null;
+    }
+    InputStream in = null;
+    try {
+      in = new FileInputStream(src);
+      return readLimited(in, max);
+    } catch (Exception e) {
+      return null;
+    } finally {
+      closeQuiet(in);
+    }
+  }
+  private static byte[] readLimited(InputStream in, long max) throws Exception {
+    if (in == null || max <= 0L) {
+      return null;
+    }
+    java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+    byte[] buf = new byte[16384];
+    int n;
+    long total = 0L;
+    while ((n = in.read(buf)) != -1) {
+      if (n == 0) {
+        continue;
+      }
+      total += n;
+      if (total > max) {
+        return null;
+      }
+      bo.write(buf, 0, n);
+    }
+    return bo.toByteArray();
   }
   static File save(Context c, Uri uri) {
     if (c == null || uri == null) {
@@ -74,7 +82,7 @@ final class Incoming {
     FileOutputStream out = null;
     try {
       String scheme = uri.getScheme();
-      if ("file".equals(scheme)) {
+      if ("file".equalsIgnoreCase(scheme)) {
         String p = uri.getPath();
         if (p == null) {
           return null;
@@ -99,11 +107,6 @@ final class Incoming {
       out.flush();
       closeQuiet(out);
       out = null;
-      File hit = FileOps.existingCrc(dir, dst);
-      if (hit != null) {
-        dst.delete();
-        return hit;
-      }
       return dst;
     } catch (Exception e) {
       OpLog.err(c, "incoming", e);

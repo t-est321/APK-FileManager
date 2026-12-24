@@ -31,11 +31,22 @@ final class Ui {
     void onPick(int which);
   }
   private static final ArrayList<WeakReference<Dialog>> OPEN = new ArrayList<WeakReference<Dialog>>();
+  private static final ArrayList<BgJob> BG = new ArrayList<BgJob>();
+  private static final class BgJob {
+    final WeakReference<Activity> owner;
+    final FileOps.Prog progress;
+    WeakReference<Thread> thread;
+    BgJob(Activity owner, FileOps.Prog progress) {
+      this.owner = new WeakReference<Activity>(owner);
+      this.progress = progress;
+    }
+  }
   private Ui() {}
   static void dismissOpen() {
     dismissOpen(null);
   }
   static void dismissOpen(Context c) {
+    cancelBg(c);
     int i;
     for (i = 0; i < OPEN.size(); i++) {
       Dialog d = OPEN.get(i).get();
@@ -74,6 +85,54 @@ final class Ui {
         OPEN.remove(i);
       } else {
         i++;
+      }
+    }
+  }
+  private static void registerBg(BgJob job) {
+    synchronized (BG) {
+      int i = 0;
+      while (i < BG.size()) {
+        BgJob old = BG.get(i);
+        Thread t = old.thread == null ? null : old.thread.get();
+        if (old.owner.get() == null || t == null || !t.isAlive()) {
+          BG.remove(i);
+        } else {
+          i++;
+        }
+      }
+      BG.add(job);
+    }
+  }
+  private static void finishBg(BgJob job) {
+    synchronized (BG) {
+      BG.remove(job);
+    }
+  }
+  private static void cancelBg(Context owner) {
+    ArrayList<BgJob> cancel = new ArrayList<BgJob>();
+    synchronized (BG) {
+      int i = 0;
+      while (i < BG.size()) {
+        BgJob job = BG.get(i);
+        Activity activity = job.owner.get();
+        Thread thread = job.thread == null ? null : job.thread.get();
+        if (activity == null || thread == null || !thread.isAlive()) {
+          BG.remove(i);
+        } else if (owner == null || activity == owner) {
+          cancel.add(job);
+          BG.remove(i);
+        } else {
+          i++;
+        }
+      }
+    }
+    for (int i = 0; i < cancel.size(); i++) {
+      BgJob job = cancel.get(i);
+      FileOps.clearProg(job.progress);
+      FileOps.setCancel(true);
+      Thread thread = job.thread == null ? null : job.thread.get();
+      if (thread != null) {
+        thread.interrupt();
       }
     }
   }
@@ -406,7 +465,7 @@ final class Ui {
       }
     }, done);
   }
-  static void bg(final Activity a, String msg, final Work work, final Runnable done) {
+  static void bg(final Activity a, final String msg, final Work work, final Runnable done) {
     LinearLayout box = box(a, null);
     final TextView tv = text(a, msg, Theme.TEXT, 14, false);
     box.addView(tv);
@@ -425,18 +484,31 @@ final class Ui {
     row.addView(pct);
     box.addView(row);
     final boolean[] cancelled = {false};
-    Button cancel = btn(a, "Cancel", Theme.DANGER);
-    LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+    LinearLayout actions = new LinearLayout(a);
+    actions.setOrientation(LinearLayout.HORIZONTAL);
+    LinearLayout.LayoutParams actionsLp = new LinearLayout.LayoutParams(
       LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-    clp.topMargin = Theme.dp(a, 10);
-    cancel.setLayoutParams(clp);
-    box.addView(cancel);
+    actionsLp.topMargin = Theme.dp(a, 10);
+    actions.setLayoutParams(actionsLp);
+    final Button background = btn(a, Lang.t("Run in background"), Theme.GOOD);
+    final Button cancel = btn(a, Lang.t("Cancel"), Theme.DANGER);
+    LinearLayout.LayoutParams bgLp = new LinearLayout.LayoutParams(
+      0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+    bgLp.rightMargin = Theme.dp(a, 4);
+    LinearLayout.LayoutParams cancelLp = new LinearLayout.LayoutParams(
+      0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+    cancelLp.leftMargin = Theme.dp(a, 4);
+    actions.addView(background, bgLp);
+    actions.addView(cancel, cancelLp);
+    box.addView(actions);
     FileOps.setCancel(false);
     FileOps.clearProg();
     final Dialog d = showBox(a, box);
     d.setCancelable(false);
     bar.startAnim();
     final WeakReference<Activity> aref = new WeakReference<Activity>(a);
+    final WeakReference<Dialog> dref = new WeakReference<Dialog>(d);
+    final WeakReference<ProgressBar> barRef = new WeakReference<ProgressBar>(bar);
     final Progress pg = new Progress(a, tv, pct, bar);
     final FileOps.Prog mine = new FileOps.Prog() {
       @Override
@@ -444,6 +516,7 @@ final class Ui {
         pg.set(done, total);
       }
     };
+    final BgJob job = new BgJob(a, mine);
     final Thread th = new Thread(new Runnable() {
       @Override
       public void run() {
@@ -458,26 +531,30 @@ final class Ui {
         } finally {
           FileOps.setCancel(false);
           FileOps.clearProg(mine);
+          finishBg(job);
           final Activity ui = aref.get();
           if (ui == null) {
-            try {
-              d.dismiss();
-            } catch (Exception ignored) {}
             return;
           }
           ui.runOnUiThread(new Runnable() {
             @Override
             public void run() {
-              bar.stopAnim();
+              ProgressBar progressBar = barRef.get();
+              if (progressBar != null) {
+                progressBar.stopAnim();
+              }
               boolean gone;
               if (Build.VERSION.SDK_INT >= 17) {
                 gone = ui.isFinishing() || ui.isDestroyed();
               } else {
                 gone = ui.isFinishing();
               }
-              try {
-                d.dismiss();
-              } catch (Exception ignored) {}
+              Dialog dialog = dref.get();
+              if (dialog != null) {
+                try {
+                  dialog.dismiss();
+                } catch (Exception ignored) {}
+              }
               if (!gone && !cancelled[0] && done != null) {
                 done.run();
               }
@@ -486,6 +563,22 @@ final class Ui {
         }
       }
     }, "fm-bg");
+    job.thread = new WeakReference<Thread>(th);
+    registerBg(job);
+    background.setOnClickListener(new View.OnClickListener() {
+      @Override
+      public void onClick(View v) {
+        bar.stopAnim();
+        try {
+          d.dismiss();
+        } catch (Exception ignored) {}
+        Activity act = aref.get();
+        if (act != null) {
+          OpLog.info(act, "bg dialog hidden: " + msg);
+          Ui.toast(act, Lang.t("Operation continues in background"));
+        }
+      }
+    });
     cancel.setOnClickListener(new View.OnClickListener() {
       @Override
       public void onClick(View v) {

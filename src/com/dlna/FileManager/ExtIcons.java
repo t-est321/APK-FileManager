@@ -14,15 +14,20 @@ final class ExtIcons {
   }
   static boolean save(Context c, String ext, File src) {
     String e = AppSettings.normExts(ext);
-    if (e.length() == 0 || src == null || !src.isFile()) {
+    if (e.length() == 0 || src == null || !src.isFile()
+        || src.length() > SvgDraw.MAX_SOURCE_BYTES) {
       return false;
     }
     dir(c).mkdirs();
     File dst = svgFile(c, e);
     try {
       FileOps.copyRec(src, dst);
+      if (!dst.isFile() || dst.length() > SvgDraw.MAX_SOURCE_BYTES) {
+        dst.delete();
+        return false;
+      }
       CACHE.clear();
-      return dst.exists();
+      return true;
     } catch (Exception ex) {
       return false;
     }
@@ -41,7 +46,8 @@ final class ExtIcons {
       return null;
     }
     try {
-      Bitmap b = SvgDraw.render(FileOps.readString(f), SZ);
+      String svg = SvgDraw.readSource(f);
+      Bitmap b = svg == null ? null : SvgDraw.render(svg, SZ);
       if (b != null) {
         CACHE.put(e, b);
       }

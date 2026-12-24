@@ -22,12 +22,38 @@ final class ZipBrowse {
     long size;
     long time;
   }
+  static final class RamUsage {
+    final int entries;
+    final long bytes;
+    final long limit;
+    RamUsage(int entries, long bytes, long limit) {
+      this.entries = entries;
+      this.bytes = bytes;
+      this.limit = limit;
+    }
+  }
+  static final class RamClearResult {
+    final int removedEntries;
+    final long removedBytes;
+    final int retainedEntries;
+    final long retainedBytes;
+    RamClearResult(int removedEntries, long removedBytes, int retainedEntries, long retainedBytes) {
+      this.removedEntries = removedEntries;
+      this.removedBytes = removedBytes;
+      this.retainedEntries = retainedEntries;
+      this.retainedBytes = retainedBytes;
+    }
+  }
   private static final HashMap<String, Node> META = new HashMap<String, Node>();
   private static final LinkedHashMap<String, byte[]> RAM =
     new LinkedHashMap<String, byte[]>(16, 0.75f, true);
+  private static final HashMap<String, Integer> RAM_PINS = new HashMap<String, Integer>();
+  private static final HashMap<String, Long> RAM_KEEP_UNTIL = new HashMap<String, Long>();
   private static final int META_MAX = 128;
   private static final int RAM_MAX = 6;
-  private static final int RAM_EACH = 1572864;
+  private static final long RAM_MAX_BYTES = AppSettings.RAM_SIZE_MAX;
+  private static final long RAM_HOLD_MILLIS = 1800000L;
+  private static long ramBytes;
   private ZipBrowse() {}
   static boolean isZipPath(String p) {
     if (p == null || p.length() == 0) {
@@ -68,25 +94,67 @@ final class ZipBrowse {
   static File root(File zip) {
     return new File(zip.getAbsolutePath() + SEP + ".");
   }
-  static void clear() {
+  static synchronized void clear() {
     META.clear();
     RAM.clear();
+    RAM_PINS.clear();
+    RAM_KEEP_UNTIL.clear();
+    ramBytes = 0L;
+  }
+  static synchronized void clearZipCache() {
+    META.clear();
+    long now = System.currentTimeMillis();
+    pruneExpiredRamLocked(now);
+    ArrayList<String> keys = new ArrayList<String>(RAM.keySet());
+    for (int i = 0; i < keys.size(); i++) {
+      String key = keys.get(i);
+      if (!key.startsWith("hold\n") && ramPinCount(key) == 0) {
+        removeRamLocked(key);
+      }
+    }
+  }
+  static synchronized RamUsage ramUsage() {
+    pruneExpiredRamLocked(System.currentTimeMillis());
+    return new RamUsage(RAM.size(), ramBytes, RAM_MAX_BYTES);
+  }
+  static synchronized RamClearResult clearRamCache() {
+    int removedEntries = 0;
+    long removedBytes = 0L;
+    int retainedEntries = 0;
+    long retainedBytes = 0L;
+    ArrayList<String> keys = new ArrayList<String>(RAM.keySet());
+    for (int i = 0; i < keys.size(); i++) {
+      String key = keys.get(i);
+      byte[] data = RAM.get(key);
+      if (data == null) {
+        continue;
+      }
+      if (ramPinCount(key) > 0) {
+        retainedEntries++;
+        retainedBytes += data.length;
+      } else {
+        removedEntries++;
+        removedBytes += data.length;
+        removeRamLocked(key);
+      }
+    }
+    return new RamClearResult(removedEntries, removedBytes, retainedEntries, retainedBytes);
   }
   static byte[] viewBytes(File zip, String inner) {
     if (zip == null || inner == null || inner.length() == 0) {
       return null;
     }
     String key = ramKey(zip, inner);
-    byte[] hit = RAM.get(key);
+    byte[] hit = getRam(key);
     if (hit != null) {
       return hit;
     }
-    byte[] b = readInner(zip, inner, RAM_EACH);
-    if (b == null) {
+    long max = AppSettings.get().zipOpenLimit();
+    byte[] b = readInner(zip, inner, max);
+    if (b == null || !putRam(key, b)) {
       return null;
     }
-    putRam(key, b);
-    return b;
+    return getRam(key);
   }
   static String ramKey(File zip, String inner) {
     if (zip == null || inner == null) {
@@ -94,37 +162,128 @@ final class ZipBrowse {
     }
     return zip.getAbsolutePath() + "\n" + inner;
   }
-  static byte[] getRam(String key) {
+  static synchronized byte[] getRam(String key) {
     if (key == null || key.length() == 0) {
       return null;
     }
-    return RAM.get(key);
+    long now = System.currentTimeMillis();
+    Long keepUntil = RAM_KEEP_UNTIL.get(key);
+    if (keepUntil != null && keepUntil.longValue() <= now && ramPinCount(key) == 0) {
+      removeRamLocked(key);
+      return null;
+    }
+    byte[] bytes = RAM.get(key);
+    if (bytes == null) {
+      RAM_KEEP_UNTIL.remove(key);
+      RAM_PINS.remove(key);
+      return null;
+    }
+    if (keepUntil != null) {
+      RAM_KEEP_UNTIL.put(key, Long.valueOf(now + RAM_HOLD_MILLIS));
+    }
+    return bytes;
   }
-  static int ramLimit() {
-    return RAM_EACH;
+  static synchronized void removeRam(String key) {
+    if (key != null && key.length() > 0) {
+      removeRamLocked(key);
+    }
   }
-  static String holdRam(String name, byte[] b) {
-    if (name == null || b == null || b.length > RAM_EACH) {
+  static synchronized boolean pinRam(String key) {
+    if (getRam(key) == null) {
+      return false;
+    }
+    RAM_PINS.put(key, Integer.valueOf(ramPinCount(key) + 1));
+    return true;
+  }
+  static synchronized void unpinRam(String key) {
+    int count = ramPinCount(key);
+    if (count <= 1) {
+      RAM_PINS.remove(key);
+    } else {
+      RAM_PINS.put(key, Integer.valueOf(count - 1));
+    }
+    pruneExpiredRamLocked(System.currentTimeMillis());
+  }
+  static synchronized String holdRam(String name, byte[] b, long max) {
+    if (name == null || b == null || max <= 0L || b.length > max || b.length > RAM_MAX_BYTES) {
       return null;
     }
     String key = "hold\n" + System.nanoTime() + "\n" + name.replace('/', '_');
-    putRam(key, b);
+    if (!putRam(key, b)) {
+      return null;
+    }
+    RAM_KEEP_UNTIL.put(key, Long.valueOf(System.currentTimeMillis() + RAM_HOLD_MILLIS));
     return key;
   }
-  static void putRam(String key, byte[] b) {
-    if (key == null || b == null) {
-      return;
+  static synchronized boolean putRam(String key, byte[] b) {
+    if (key == null || key.length() == 0 || b == null || b.length > RAM_MAX_BYTES) {
+      return false;
     }
-    RAM.put(key, b);
-    while (RAM.size() > RAM_MAX) {
-      String drop = RAM.keySet().iterator().next();
-      if (key.equals(drop)) {
-        break;
+    long now = System.currentTimeMillis();
+    pruneExpiredRamLocked(now);
+    byte[] old = RAM.get(key);
+    long neededBytes = ramBytes - (old == null ? 0L : old.length) + b.length;
+    int neededCount = RAM.size() + (old == null ? 1 : 0);
+    ArrayList<String> drop = new ArrayList<String>();
+    ArrayList<String> keys = new ArrayList<String>(RAM.keySet());
+    for (int i = 0; i < keys.size() && (neededCount > RAM_MAX || neededBytes > RAM_MAX_BYTES); i++) {
+      String candidate = keys.get(i);
+      if (candidate.equals(key) || ramProtected(candidate, now)) {
+        continue;
       }
-      RAM.remove(drop);
+      byte[] value = RAM.get(candidate);
+      if (value == null) {
+        continue;
+      }
+      drop.add(candidate);
+      neededCount--;
+      neededBytes -= value.length;
+    }
+    if (neededCount > RAM_MAX || neededBytes > RAM_MAX_BYTES) {
+      return false;
+    }
+    for (int i = 0; i < drop.size(); i++) {
+      removeRamLocked(drop.get(i));
+    }
+    old = RAM.put(key, b);
+    if (old != null) {
+      ramBytes -= old.length;
+    }
+    ramBytes += b.length;
+    return true;
+  }
+  private static int ramPinCount(String key) {
+    Integer count = RAM_PINS.get(key);
+    return count == null ? 0 : count.intValue();
+  }
+  private static boolean ramProtected(String key, long now) {
+    if (ramPinCount(key) > 0) {
+      return true;
+    }
+    Long keepUntil = RAM_KEEP_UNTIL.get(key);
+    return keepUntil != null && keepUntil.longValue() > now;
+  }
+  private static void pruneExpiredRamLocked(long now) {
+    ArrayList<String> keys = new ArrayList<String>(RAM_KEEP_UNTIL.keySet());
+    for (int i = 0; i < keys.size(); i++) {
+      String key = keys.get(i);
+      Long keepUntil = RAM_KEEP_UNTIL.get(key);
+      if (keepUntil == null || keepUntil.longValue() <= now) {
+        if (ramPinCount(key) == 0) {
+          removeRamLocked(key);
+        }
+      }
     }
   }
-  private static byte[] readInner(File zip, String inner, int max) {
+  private static void removeRamLocked(String key) {
+    byte[] removed = RAM.remove(key);
+    if (removed != null) {
+      ramBytes -= removed.length;
+    }
+    RAM_PINS.remove(key);
+    RAM_KEEP_UNTIL.remove(key);
+  }
+  private static byte[] readInner(File zip, String inner, long max) {
     if (TarOps.tarName(zip.getName())) {
       return null;
     }

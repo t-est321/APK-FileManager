@@ -12,9 +12,7 @@ import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.zip.CRC32;
 import java.util.zip.ZipEntry;
-import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
 final class FileOps {
   static volatile boolean cancelOp;
@@ -81,9 +79,6 @@ final class FileOps {
       }
     }
     return false;
-  }
-  static String[] rootHints() {
-    return ROOT_FALLBACK;
   }
   private FileOps() {}
   static String ext(String name) {
@@ -215,44 +210,6 @@ final class FileOps {
       in.close();
     }
   }
-  static String hexDump(File f, long max) throws IOException {
-    FileInputStream in = new FileInputStream(f);
-    try {
-      StringBuilder sb = new StringBuilder();
-      byte[] row = new byte[16];
-      long off = 0L;
-      long left = max < 0L ? Long.MAX_VALUE : max;
-      while (left > 0L) {
-        int n = in.read(row, 0, (int) Math.min(16L, left));
-        if (n <= 0) {
-          break;
-        }
-        sb.append(String.format(Locale.US, "%08X  ", Long.valueOf(off)));
-        int i;
-        for (i = 0; i < 16; i++) {
-          if (i == 8) {
-            sb.append(' ');
-          }
-          if (i < n) {
-            sb.append(String.format(Locale.US, "%02X ", Integer.valueOf(row[i] & 255)));
-          } else {
-            sb.append("   ");
-          }
-        }
-        sb.append(' ');
-        for (i = 0; i < n; i++) {
-          int b = row[i] & 255;
-          sb.append(b >= 32 && b < 127 ? (char) b : '.');
-        }
-        sb.append('\n');
-        off += n;
-        left -= n;
-      }
-      return sb.toString();
-    } finally {
-      in.close();
-    }
-  }
   static boolean canList(File dir) {
     String[] n = dir.list();
     return n != null;
@@ -288,59 +245,6 @@ final class FileOps {
       return MapBrowse.isDir(f);
     }
     return isRootHint(f);
-  }
-  static int unzip(File zip, File dest, boolean overwrite) throws IOException {
-    if (overwrite && dest.exists()) {
-      deleteRec(dest);
-    }
-    dest.mkdirs();
-    int count = 0;
-    String root = dest.getCanonicalPath();
-    ZipInputStream in = new ZipInputStream(new FileInputStream(zip));
-    try {
-      ZipEntry e;
-      byte[] buf = new byte[8192];
-      while ((e = in.getNextEntry()) != null) {
-        String name = e.getName();
-        if (name.length() == 0) {
-          in.closeEntry();
-          continue;
-        }
-        File out = new File(dest, name);
-        String canon = out.getCanonicalPath();
-        if (!canon.equals(root) && !canon.startsWith(root + File.separator)) {
-          in.closeEntry();
-          continue;
-        }
-        if (e.isDirectory() || name.endsWith("/")) {
-          out.mkdirs();
-          in.closeEntry();
-          continue;
-        }
-        File parent = out.getParentFile();
-        if (parent != null && !parent.exists()) {
-          parent.mkdirs();
-        }
-        if (out.exists() && !overwrite) {
-          in.closeEntry();
-          continue;
-        }
-        FileOutputStream os = new FileOutputStream(out);
-        try {
-          int n;
-          while ((n = in.read(buf)) > 0) {
-            os.write(buf, 0, n);
-          }
-        } finally {
-          os.close();
-        }
-        count++;
-        in.closeEntry();
-      }
-    } finally {
-      in.close();
-    }
-    return count;
   }
   static int zipTo(File[] srcs, File zip) throws IOException {
     File parent = zip.getParentFile();
@@ -714,6 +618,19 @@ final class FileOps {
     }
     return sum;
   }
+  static int sampleSize(int width, int height, int maxDim) {
+    if (width <= 0 || height <= 0 || maxDim <= 0) {
+      return 1;
+    }
+    int sample = 1;
+    while (width / sample > maxDim || height / sample > maxDim) {
+      if (sample > 1073741823) {
+        return sample;
+      }
+      sample *= 2;
+    }
+    return sample;
+  }
   static String humanSize(long bytes) {
     if (bytes < 1024) {
       return bytes + " B";
@@ -726,6 +643,12 @@ final class FileOps {
       u++;
     } while (v >= 1024.0 && u < 3);
     return String.format(Locale.US, "%.1f %s", Double.valueOf(v), units[u]);
+  }
+  static String sizeWithBytes(long bytes) {
+    if (bytes < 0L) {
+      return "unknown";
+    }
+    return humanSize(bytes) + " (" + bytes + " " + (bytes == 1L ? "Byte" : "Bytes") + ")";
   }
   static String readString(File f) throws IOException {
     FileInputStream in = new FileInputStream(f);
@@ -1025,69 +948,12 @@ final class FileOps {
     }
     return n;
   }
-  static long crc32(File f) {
-    if (f == null || !f.isFile()) {
-      return -1L;
-    }
-    FileInputStream in = null;
-    try {
-      in = new FileInputStream(f);
-      CRC32 c = new CRC32();
-      byte[] buf = new byte[8192];
-      int n;
-      while ((n = in.read(buf)) > 0) {
-        c.update(buf, 0, n);
-      }
-      return c.getValue();
-    } catch (Exception e) {
-      return -1L;
-    } finally {
-      if (in != null) {
-        try {
-          in.close();
-        } catch (Exception ignored) {}
-      }
-    }
-  }
-  static File existingCrc(File dir, File src) {
-    if (dir == null || src == null || !src.isFile()) {
-      return null;
-    }
-    long len = src.length();
-    long crc = crc32(src);
-    if (crc < 0L) {
-      return null;
-    }
-    File[] kids = dir.listFiles();
-    if (kids == null) {
-      return null;
-    }
-    String skip = src.getAbsolutePath();
-    int i;
-    for (i = 0; i < kids.length; i++) {
-      File k = kids[i];
-      if (!k.isFile() || k.length() != len) {
-        continue;
-      }
-      if (skip.equals(k.getAbsolutePath())) {
-        continue;
-      }
-      if (crc32(k) == crc) {
-        return k;
-      }
-    }
-    return null;
-  }
-  static File copyFileDedup(File src, File dir) throws IOException {
+  static File copyFileUnique(File src, File dir) throws IOException {
     if (src == null || !src.isFile()) {
       throw new IOException("copy");
     }
     if (!dir.exists() && !dir.mkdirs()) {
       throw new IOException("mkdir " + dir);
-    }
-    File hit = existingCrc(dir, src);
-    if (hit != null) {
-      return hit;
     }
     File dst = new File(dir, TrashStore.uniqueName(dir, src.getName()));
     copyRec(src, dst);

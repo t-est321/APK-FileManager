@@ -16,7 +16,115 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.VideoView;
 import java.io.File;
+import java.lang.ref.WeakReference;
+import java.util.ArrayList;
 public final class ViewerActivity extends Activity {
+  private static final class ImageResult {
+    private Bitmap bitmap;
+    private boolean cancelled;
+    synchronized void set(Bitmap value) {
+      if (cancelled) {
+        recycle(value);
+      } else {
+        bitmap = value;
+      }
+    }
+    synchronized Bitmap take() {
+      Bitmap value = bitmap;
+      bitmap = null;
+      return value;
+    }
+    synchronized void cancel() {
+      cancelled = true;
+      recycle(bitmap);
+      bitmap = null;
+    }
+    private static void recycle(Bitmap value) {
+      if (value != null && !value.isRecycled()) {
+        value.recycle();
+      }
+    }
+  }
+  private static final class ImageDecodeTask implements Runnable {
+    private final String path;
+    private final byte[] ram;
+    private final ImageResult result;
+    ImageDecodeTask(String path, byte[] ram, ImageResult result) {
+      this.path = path;
+      this.ram = ram;
+      this.result = result;
+    }
+    @Override
+    public void run() {
+      Bitmap bitmap = decode(path, ram);
+      if (Thread.currentThread().isInterrupted() || FileOps.cancelled()) {
+        ImageResult.recycle(bitmap);
+        result.cancel();
+      } else {
+        result.set(bitmap);
+      }
+    }
+  }
+  private static final class ImageDisplayResult implements Runnable {
+    private final WeakReference<ViewerActivity> owner;
+    private final WeakReference<FrameLayout> stage;
+    private final String path;
+    private final int generation;
+    private final ImageResult result;
+    ImageDisplayResult(ViewerActivity owner, FrameLayout stage, String path, int generation,
+        ImageResult result) {
+      this.owner = new WeakReference<ViewerActivity>(owner);
+      this.stage = new WeakReference<FrameLayout>(stage);
+      this.path = path;
+      this.generation = generation;
+      this.result = result;
+    }
+    @Override
+    public void run() {
+      ViewerActivity activity = owner.get();
+      if (activity != null) {
+        activity.removePendingImage(result);
+      }
+      Bitmap bitmap = result.take();
+      FrameLayout target = stage.get();
+      if (activity == null || target == null || activity.isFinishing() || activity.isDestroyed()
+          || generation != activity.imgGen) {
+        ImageResult.recycle(bitmap);
+        return;
+      }
+      if (bitmap == null) {
+        Ui.toast(activity, "Cannot decode image");
+        OpLog.err(activity, "decode fail " + path);
+        activity.finish();
+        return;
+      }
+      ImageView iv = new ImageView(activity);
+      iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+      iv.setAdjustViewBounds(true);
+      if (activity.imageView != null) {
+        activity.imageView.setImageDrawable(null);
+        activity.imageView = null;
+      }
+      if (activity.imageBmp != null && activity.imageBmp != bitmap && !activity.imageBmp.isRecycled()) {
+        activity.imageBmp.recycle();
+      }
+      activity.imageBmp = bitmap;
+      activity.imageView = iv;
+      iv.setImageBitmap(bitmap);
+      ZoomPane pane = activity.newZoomPane();
+      pane.addView(iv, new FrameLayout.LayoutParams(
+        FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.CENTER));
+      target.addView(pane, 0, new FrameLayout.LayoutParams(
+        FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+      int i;
+      for (i = 0; i < target.getChildCount(); i++) {
+        if (target.getChildAt(i) instanceof LinearLayout) {
+          target.getChildAt(i).bringToFront();
+        }
+      }
+      Ui.toast(activity, bitmap.getWidth() + " x " + bitmap.getHeight());
+    }
+  }
   private static final int MAX_DIM = 2048;
   private VideoView video;
   private GifView gif;
@@ -29,10 +137,13 @@ public final class ViewerActivity extends Activity {
   private boolean prepared;
   private int duration;
   private Bitmap imageBmp;
+  private ImageView imageView;
   private File[] imgFiles;
   private int imgAt;
   private int imgGen;
+  private final ArrayList<ImageResult> pendingImages = new ArrayList<ImageResult>();
   private FrameLayout imgStage;
+  private String ramLeaseKey;
   private boolean wasPlaying = false;
   private int position = 0;
   private final Runnable progressTick = new Runnable() {
@@ -46,7 +157,8 @@ public final class ViewerActivity extends Activity {
   protected void onCreate(Bundle b) {
     super.onCreate(b);
     String path = getIntent().getStringExtra("path");
-    final String ramKey = getIntent().getStringExtra("ram");
+    ramLeaseKey = getIntent().getStringExtra("ram");
+    final String ramKey = ramLeaseKey;
     final byte[] ram = ZipBrowse.getRam(ramKey);
     final File f = new File(path == null ? "" : path);
     LinearLayout root = new LinearLayout(this);
@@ -84,17 +196,13 @@ public final class ViewerActivity extends Activity {
       if ("gif".equals(FileOps.ext(f.getName())) || gifHead) {
         gif = ram != null ? new GifView(this, ram) : new GifView(this, f.getAbsolutePath());
         if (gif.ready()) {
-          ZoomPane zp = new ZoomPane(this);
-          zp.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) { toggleBars(); }
-          });
+          ZoomPane zp = newZoomPane();
           zp.addView(gif, new FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
           stage.addView(zp, new FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
           gif.startMovie();
-          Ui.toast(this, "GIF  pinch + drag");
+          Ui.toast(this, "GIF");
         } else {
           gif = null;
           loadImage(stage, f, ram);
@@ -148,6 +256,16 @@ public final class ViewerActivity extends Activity {
       }
     }
   }
+  private ZoomPane newZoomPane() {
+    ZoomPane pane = new ZoomPane(this);
+    pane.setOnClickListener(new View.OnClickListener() {
+      @Override
+      public void onClick(View v) {
+        toggleBars();
+      }
+    });
+    return pane;
+  }
   private void addImgNav(final FrameLayout stage) {
     if (imgFiles == null || imgFiles.length < 2) {
       return;
@@ -193,6 +311,13 @@ public final class ViewerActivity extends Activity {
     }
     imgAt = (imgAt + d + imgFiles.length) % imgFiles.length;
     imgGen++;
+    cancelPendingImages();
+    if (imageView != null) {
+      imageView.setImageDrawable(null);
+      imageView = null;
+    }
+    ImageResult.recycle(imageBmp);
+    imageBmp = null;
     if (gif != null) {
       gif.stopMovie();
       gif = null;
@@ -210,7 +335,7 @@ public final class ViewerActivity extends Activity {
     if ("gif".equals(FileOps.ext(nf.getName())) || Media.gifHeader(nf)) {
       gif = new GifView(this, nf.getAbsolutePath());
       if (gif.ready()) {
-        ZoomPane zp = new ZoomPane(this);
+        ZoomPane zp = newZoomPane();
         zp.addView(gif, new FrameLayout.LayoutParams(
           FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         imgStage.addView(zp, 0, new FrameLayout.LayoutParams(
@@ -227,57 +352,29 @@ public final class ViewerActivity extends Activity {
     }
     loadImage(imgStage, nf, null);
   }
+  private void cancelPendingImages() {
+    synchronized (pendingImages) {
+      for (int i = 0; i < pendingImages.size(); i++) {
+        pendingImages.get(i).cancel();
+      }
+      pendingImages.clear();
+    }
+  }
+  private void removePendingImage(ImageResult result) {
+    synchronized (pendingImages) {
+      pendingImages.remove(result);
+    }
+  }
   private void loadImage(final FrameLayout stage, File f, final byte[] ram) {
     final String path = f.getAbsolutePath();
     final int gen = ++imgGen;
-    final Bitmap[] out = new Bitmap[1];
-    Ui.bg(this, "Loading image...", new Runnable() {
-      @Override
-      public void run() {
-        out[0] = decode(path, ram);
-      }
-    }, new Runnable() {
-      @Override
-      public void run() {
-        Bitmap bmp = out[0];
-        if (gen != imgGen) {
-          if (bmp != null && !bmp.isRecycled()) {
-            bmp.recycle();
-          }
-          return;
-        }
-        if (bmp == null) {
-          Ui.toast(ViewerActivity.this, "Cannot decode image");
-          OpLog.err(ViewerActivity.this, "decode fail " + path);
-          finish();
-          return;
-        }
-        ImageView iv = new ImageView(ViewerActivity.this);
-        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        iv.setAdjustViewBounds(true);
-        if (imageBmp != null && imageBmp != bmp && !imageBmp.isRecycled()) {
-          imageBmp.recycle();
-        }
-        imageBmp = bmp;
-        iv.setImageBitmap(bmp);
-        ZoomPane zp = new ZoomPane(ViewerActivity.this);
-        zp.setOnClickListener(new View.OnClickListener() {
-          @Override
-          public void onClick(View v) { toggleBars(); }
-        });
-        zp.addView(iv, new FrameLayout.LayoutParams(
-          FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.CENTER));
-        stage.addView(zp, 0, new FrameLayout.LayoutParams(
-          FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
-        int i;
-        for (i = 0; i < stage.getChildCount(); i++) {
-          if (stage.getChildAt(i) instanceof LinearLayout) {
-            stage.getChildAt(i).bringToFront();
-          }
-        }
-        Ui.toast(ViewerActivity.this, bmp.getWidth() + " x " + bmp.getHeight() + "  pinch + drag");
-      }
-    });
+    cancelPendingImages();
+    final ImageResult result = new ImageResult();
+    synchronized (pendingImages) {
+      pendingImages.add(result);
+    }
+    Ui.bg(this, "Loading image...", new ImageDecodeTask(path, ram, result),
+      new ImageDisplayResult(this, stage, path, gen, result));
   }
   private static Bitmap decode(String path, byte[] ram) {
     if (path != null) {
@@ -288,8 +385,16 @@ public final class ViewerActivity extends Activity {
           try {
             cap = AppSettings.get().svgRes();
           } catch (Exception ignored) {}
-          String svg = ram != null ? new String(ram, "UTF-8") : FileOps.readString(new File(path));
-          return SvgDraw.renderFit(svg, cap);
+          String svg;
+          if (ram != null) {
+            if (ram.length > SvgDraw.MAX_SOURCE_BYTES) {
+              return null;
+            }
+            svg = new String(ram, "UTF-8");
+          } else {
+            svg = SvgDraw.readSource(new File(path));
+          }
+          return svg == null ? null : SvgDraw.renderFit(svg, cap);
         } catch (Exception e) {
           return null;
         }
@@ -305,18 +410,17 @@ public final class ViewerActivity extends Activity {
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
       return null;
     }
-    int cap = MAX_DIM;
+    boolean compress = false;
     try {
-      if (AppSettings.get().imgCompress) {
-        cap = 1024;
-      }
+      compress = AppSettings.get().imgCompress;
     } catch (Exception ignored) {}
-    int sample = 1;
-    while (bounds.outWidth / sample > cap || bounds.outHeight / sample > cap) {
-      sample *= 2;
-    }
+    int cap = compress ? 1024 : MAX_DIM;
+    int sample = FileOps.sampleSize(bounds.outWidth, bounds.outHeight, cap);
     BitmapFactory.Options o = new BitmapFactory.Options();
     o.inSampleSize = sample;
+    if (compress && "image/jpeg".equals(bounds.outMimeType)) {
+      o.inPreferredConfig = Bitmap.Config.RGB_565;
+    }
     try {
       Bitmap bmp = ram != null ? BitmapFactory.decodeByteArray(ram, 0, ram.length, o)
         : decodeStream(path, o);
@@ -510,9 +614,13 @@ public final class ViewerActivity extends Activity {
     video = new VideoView(this);
     video.setKeepScreenOn(true);
     try {
-      video.setVideoPath(f.getAbsolutePath());
+      if (ramLeaseKey != null && ZipBrowse.getRam(ramLeaseKey) != null) {
+        video.setVideoURI(InstallProvider.ramUri(ramLeaseKey, f.getName()));
+      } else {
+        video.setVideoPath(f.getAbsolutePath());
+      }
     } catch (Exception e) {
-      OpLog.err(this, "setVideoPath", e);
+      OpLog.err(this, "setVideoSource", e);
       Ui.toast(this, "Cannot open video");
       finish();
       return;
@@ -633,14 +741,26 @@ public final class ViewerActivity extends Activity {
       gif = null;
     }
     if (video != null) {
+      video.setOnPreparedListener(null);
+      video.setOnCompletionListener(null);
+      video.setOnErrorListener(null);
+      video.setOnClickListener(null);
       try {
         video.stopPlayback();
       } catch (Exception ignored) {}
       video = null;
     }
-    if (imageBmp != null && !imageBmp.isRecycled()) {
-      imageBmp.recycle();
-      imageBmp = null;
+    imgGen++;
+    cancelPendingImages();
+    if (imageView != null) {
+      imageView.setImageDrawable(null);
+      imageView = null;
+    }
+    ImageResult.recycle(imageBmp);
+    imageBmp = null;
+    if (ramLeaseKey != null) {
+      ZipBrowse.unpinRam(ramLeaseKey);
+      ramLeaseKey = null;
     }
     super.onDestroy();
   }

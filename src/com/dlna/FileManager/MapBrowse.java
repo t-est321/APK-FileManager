@@ -20,6 +20,8 @@ final class MapBrowse {
   private static final HashMap<String, Node> META = new HashMap<String, Node>();
   private static File loaded;
   private static Object tree;
+  private static long loadedModified;
+  private static long loadedLength;
   private MapBrowse() {}
   static boolean isMapPath(String p) {
     return p != null && p.indexOf(SEP) >= 0;
@@ -97,17 +99,39 @@ final class MapBrowse {
     META.clear();
     loaded = null;
     tree = null;
+    loadedModified = 0L;
+    loadedLength = 0L;
   }
   static Object tree(File dat) throws IOException {
     if (dat == null || !dat.isFile()) {
       throw new IOException("dat");
     }
-    if (loaded != null && tree != null && loaded.getAbsolutePath().equals(dat.getAbsolutePath())) {
+    long modified = dat.lastModified();
+    long length = dat.length();
+    boolean same = loaded != null && loaded.getAbsolutePath().equals(dat.getAbsolutePath());
+    if (same && tree != null && loadedModified == modified && loadedLength == length) {
       return tree;
+    }
+    if (same) {
+      forgetMeta(dat);
     }
     tree = MapArch.read(dat);
     loaded = dat;
+    loadedModified = dat.lastModified();
+    loadedLength = dat.length();
     return tree;
+  }
+  private static void forgetMeta(File dat) {
+    if (dat == null) {
+      return;
+    }
+    String head = dat.getAbsolutePath() + SEP;
+    Iterator<String> it = META.keySet().iterator();
+    while (it.hasNext()) {
+      if (it.next().startsWith(head)) {
+        it.remove();
+      }
+    }
   }
   static void remember(File dat, List<Node> nodes) {
     int i;
@@ -141,7 +165,7 @@ final class MapBrowse {
       Node n = new Node();
       boolean dir = val instanceof Map && !leafMap((Map<?, ?>) val);
       n.dir = dir;
-      n.name = dir ? key : fileName(key);
+      n.name = dir ? key : MapArch.fileName(key);
       String pre = inner == null || inner.length() == 0 ? "" : inner + "/";
       n.inner = pre + n.name;
       n.size = dir ? 0L : sizeOf(val);
@@ -201,6 +225,8 @@ final class MapBrowse {
     MapArch.writeObj(dat, root);
     loaded = dat;
     tree = root;
+    loadedModified = dat.lastModified();
+    loadedLength = dat.length();
   }
   static void remove(File dat, String inner) throws IOException {
     Object root = tree(dat);
@@ -226,6 +252,8 @@ final class MapBrowse {
     MapArch.writeObj(dat, root);
     loaded = dat;
     tree = root;
+    loadedModified = dat.lastModified();
+    loadedLength = dat.length();
   }
   static void replace(File dat, String inner, File src) throws IOException {
     Object root = tree(dat);
@@ -239,6 +267,8 @@ final class MapBrowse {
     MapArch.writeObj(dat, root);
     loaded = dat;
     tree = root;
+    loadedModified = dat.lastModified();
+    loadedLength = dat.length();
   }
   private static void put(Object root, String inner, Object val) throws IOException {
     if (!(root instanceof Map)) {
@@ -294,7 +324,7 @@ final class MapBrowse {
     while (it.hasNext()) {
       Map.Entry e = (Map.Entry) it.next();
       String k = String.valueOf(e.getKey());
-      if (k.equals(key) || fileName(k).equals(key)) {
+      if (k.equals(key) || MapArch.fileName(k).equals(key)) {
         return e.getValue();
       }
     }
@@ -311,7 +341,7 @@ final class MapBrowse {
     Iterator it = map.keySet().iterator();
     while (it.hasNext()) {
       String k = String.valueOf(it.next());
-      if (k.equals(key) || fileName(k).equals(key)) {
+      if (k.equals(key) || MapArch.fileName(k).equals(key)) {
         return k;
       }
     }
@@ -350,12 +380,6 @@ final class MapBrowse {
       }
     }
     return true;
-  }
-  private static String fileName(String key) {
-    if (key.indexOf('.') >= 0) {
-      return key;
-    }
-    return key + ".txt";
   }
   private static String stripTxt(String key) {
     if (key.endsWith(".txt") && key.length() > 4) {

@@ -28,6 +28,8 @@ public final class HtmlActivity extends Activity {
   private WebView wv;
   private File htmlFile;
   private File viewDir;
+  private String ramKey;
+  private boolean ramPinned;
   private ValueCallback<Uri[]> fileCb;
   private ValueCallback<Uri> fileCbOld;
   @Override
@@ -37,6 +39,9 @@ public final class HtmlActivity extends Activity {
     super.onCreate(b);
     String path = getIntent().getStringExtra("path");
     htmlFile = new File(path == null ? "" : path);
+    ramKey = getIntent().getStringExtra("ram");
+    ramPinned = ramKey != null && ramKey.length() > 0;
+    final byte[] ram = ZipBrowse.getRam(ramKey);
     viewDir = AppSettings.htmlViewDir(this);
     viewDir.mkdirs();
     AppSettings s = AppSettings.get();
@@ -44,14 +49,16 @@ public final class HtmlActivity extends Activity {
       FileOps.deleteRec(viewDir);
       viewDir.mkdirs();
     }
-    if (s.htmlCopyAssets) {
-      copyAssets(htmlFile, viewDir);
-    } else {
-      try {
-        FileOps.copyRec(htmlFile, new File(viewDir, htmlFile.getName()));
-      } catch (Exception ignored) {}
+    if (ram == null) {
+      if (s.htmlCopyAssets) {
+        copyAssets(htmlFile, viewDir);
+      } else {
+        try {
+          FileOps.copyRec(htmlFile, new File(viewDir, htmlFile.getName()));
+        } catch (Exception ignored) {}
+      }
     }
-    String content = readHtml(htmlFile);
+    String content = ram == null ? readHtml(htmlFile) : readHtml(ram);
     if (s.htmlShowBar) {
       content = injectBar(content, htmlFile.getName(), s.htmlHideBar);
     }
@@ -218,6 +225,17 @@ public final class HtmlActivity extends Activity {
         return FileOps.readString(f).substring(0, (int) Math.min(f.length(), lim));
       }
       return FileOps.readString(f);
+    } catch (Exception e) {
+      return "<html><body><p>Read error</p></body></html>";
+    }
+  }
+  private static String readHtml(byte[] bytes) {
+    if (bytes == null) {
+      return "<html><body><p>Read error</p></body></html>";
+    }
+    int n = (int) Math.min(bytes.length, 5L * 1024L * 1024L);
+    try {
+      return new String(bytes, 0, n, "UTF-8");
     } catch (Exception e) {
       return "<html><body><p>Read error</p></body></html>";
     }
@@ -508,12 +526,17 @@ public final class HtmlActivity extends Activity {
         wv.loadUrl("about:blank");
         wv.clearHistory();
         wv.removeJavascriptInterface("FmBridge");
+        wv.setDownloadListener(null);
         wv.setWebChromeClient(null);
         wv.setWebViewClient(null);
         wv.removeAllViews();
         wv.destroy();
       } catch (Exception ignored) {}
       wv = null;
+    }
+    if (ramPinned) {
+      ZipBrowse.unpinRam(ramKey);
+      ramPinned = false;
     }
     super.onDestroy();
   }

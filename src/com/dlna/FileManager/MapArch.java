@@ -13,7 +13,6 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
 final class MapArch {
   private MapArch() {}
@@ -219,7 +218,7 @@ final class MapArch {
       return sb.toString().getBytes();
     }
   }
-  private static String fileName(String key) {
+  static String fileName(String key) {
     if (key.indexOf('.') >= 0) {
       return key;
     }

@@ -1,4 +1,5 @@
 package com.dlna.FileManager;
+import android.app.ActivityManager;
 import android.content.Context;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
@@ -14,6 +15,37 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 final class Thumbs {
+  static long availableMemoryBytes(Context c) {
+    long now = System.currentTimeMillis();
+    synchronized (Thumbs.class) {
+      if (ramSampleBytes > 0L && now >= ramSampleAt && now - ramSampleAt < 5000L) {
+        return ramSampleBytes;
+      }
+    }
+    long available = 0L;
+    try {
+      ActivityManager am = c == null ? null
+        : (ActivityManager) c.getSystemService(Context.ACTIVITY_SERVICE);
+      if (am != null) {
+        ActivityManager.MemoryInfo info = new ActivityManager.MemoryInfo();
+        am.getMemoryInfo(info);
+        available = info.availMem;
+      }
+    } catch (Exception ignored) {}
+    if (available <= 0L) {
+      Runtime rt = Runtime.getRuntime();
+      long heap = rt.maxMemory() - rt.totalMemory();
+      if (heap < 0L) {
+        heap = 0L;
+      }
+      available = rt.freeMemory() + heap;
+    }
+    synchronized (Thumbs.class) {
+      ramSampleAt = now;
+      ramSampleBytes = available;
+    }
+    return available;
+  }
   private static int target() {
     int n = 192;
     try {
@@ -24,9 +56,13 @@ final class Thumbs {
     }
     return n;
   }
-  private static final SoftBmp CACHE = new SoftBmp(24);
+  private static final SoftBmp CACHE = new SoftBmp(24, true);
   private static Handler handler;
   private static ThreadPoolExecutor exec;
+  private static long generation;
+  private static long ramSampleAt;
+  private static long ramSampleBytes;
+  private static volatile boolean scrolling;
   private Thumbs() {}
   private static synchronized void ensureInit() {
     if (handler == null) {
@@ -39,6 +75,8 @@ final class Thumbs {
     }
   }
   static synchronized void clear() {
+    generation++;
+    scrolling = false;
     CACHE.clear();
     if (exec != null) {
       exec.shutdownNow();
@@ -49,10 +87,30 @@ final class Thumbs {
       handler = null;
     }
   }
+  static boolean setScrolling(boolean value) {
+    boolean changed = scrolling != value;
+    scrolling = value;
+    return changed;
+  }
+  static void setCacheLimit(int count) {
+    CACHE.setMax(count);
+  }
+  private static boolean shouldDefer() {
+    if (!scrolling) {
+      return false;
+    }
+    try {
+      return AppSettings.get().optDeferThumbsDuringScroll;
+    } catch (Exception ignored) {
+      return false;
+    }
+  }
   static void bind(Context c, ImageView iv, String path, int kind) {
-    if (AppSettings.get().optNoThumbs) {
+    AppSettings settings = AppSettings.get();
+    if (settings.optNoThumbs) {
       return;
     }
+    CACHE.setMax(settings.thumbCacheCount(availableMemoryBytes(c)));
     final String p = path;
     final int k = kind;
     Bitmap cached = CACHE.get(p);
@@ -63,12 +121,21 @@ final class Thumbs {
     }
     iv.setTag(p);
     iv.setImageBitmap(Icons.of(k, k == FileGlyph.DIR ? Icons.dirTint() : Icons.tintFor(k)));
+    if (scrolling && settings.optDeferThumbsDuringScroll) {
+      return;
+    }
     if (k != FileGlyph.IMG && k != FileGlyph.VIDEO && k != FileGlyph.APK) {
       return;
     }
     ensureInit();
-    final ThreadPoolExecutor pool = exec;
-    final Handler h = handler;
+    final ThreadPoolExecutor pool;
+    final Handler h;
+    final long gen;
+    synchronized (Thumbs.class) {
+      pool = exec;
+      h = handler;
+      gen = generation;
+    }
     if (pool == null || h == null) {
       return;
     }
@@ -79,21 +146,41 @@ final class Thumbs {
         @Override
         public void run() {
           Context ctx = cref.get();
-          final Bitmap d = ctx == null ? null : decode(ctx, p, k);
+          ImageView target = ref.get();
+          if (ctx == null || target == null || !p.equals(target.getTag()) || shouldDefer()) {
+            return;
+          }
+          final Bitmap d = decode(ctx, p, k);
           if (d == null) {
             return;
           }
-          CACHE.put(p, d);
-          Handler ui = handler;
-          if (ui == null) {
+          target = ref.get();
+          if (target == null || !p.equals(target.getTag()) || shouldDefer()) {
+            if (!d.isRecycled()) {
+              d.recycle();
+            }
             return;
           }
-          ui.post(new Runnable() {
+          synchronized (Thumbs.class) {
+            if (gen != generation || exec != pool || handler != h) {
+              if (!d.isRecycled()) {
+                d.recycle();
+              }
+              return;
+            }
+            CACHE.put(p, d);
+          }
+          h.post(new Runnable() {
             @Override
             public void run() {
-              ImageView v = ref.get();
-              if (v != null && p.equals(v.getTag())) {
-                v.setImageBitmap(d);
+              synchronized (Thumbs.class) {
+                if (gen != generation || exec != pool || handler != h || shouldDefer()) {
+                  return;
+                }
+                ImageView v = ref.get();
+                if (v != null && p.equals(v.getTag())) {
+                  v.setImageBitmap(d);
+                }
               }
             }
           });
@@ -112,7 +199,8 @@ final class Thumbs {
       String low = path.toLowerCase(java.util.Locale.US);
       if (low.endsWith(".svg")) {
         try {
-          return SvgDraw.render(FileOps.readString(new java.io.File(path)), target());
+          String svg = SvgDraw.readSource(new java.io.File(path));
+          return svg == null ? null : SvgDraw.render(svg, target());
         } catch (Exception e) {
           return null;
         }
@@ -129,10 +217,7 @@ final class Thumbs {
           cap = Math.max(48, target());
         }
       } catch (Exception ignored) {}
-      int sample = 1;
-      while (bounds.outWidth / sample > cap || bounds.outHeight / sample > cap) {
-        sample *= 2;
-      }
+      int sample = FileOps.sampleSize(bounds.outWidth, bounds.outHeight, cap);
       BitmapFactory.Options o = new BitmapFactory.Options();
       o.inSampleSize = sample;
       o.inPreferredConfig = Bitmap.Config.RGB_565;
@@ -171,14 +256,23 @@ final class Thumbs {
     }
     int w = raw.getWidth();
     int h = raw.getHeight();
-    if (w > target() || h > target()) {
-      float s = target() / (float) Math.max(w, h);
-      Bitmap scaled = Bitmap.createScaledBitmap(raw, Math.max(1, Math.round(w * s)),
-        Math.max(1, Math.round(h * s)), true);
-      if (scaled != raw) {
-        raw.recycle();
+    int limit = target();
+    if (w > limit || h > limit) {
+      float s = limit / (float) Math.max(w, h);
+      Bitmap scaled = null;
+      try {
+        scaled = Bitmap.createScaledBitmap(raw, Math.max(1, Math.round(w * s)),
+          Math.max(1, Math.round(h * s)), true);
+        return scaled;
+      } catch (OutOfMemoryError e) {
+        return null;
+      } catch (Exception e) {
+        return null;
+      } finally {
+        if (scaled != raw && !raw.isRecycled()) {
+          raw.recycle();
+        }
       }
-      return scaled;
     }
     return raw;
   }

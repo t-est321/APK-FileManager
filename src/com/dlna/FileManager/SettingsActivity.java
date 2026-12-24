@@ -4,32 +4,80 @@ import android.content.Intent;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.Process;
+import android.text.Editable;
+import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import java.io.File;
+import java.lang.ref.WeakReference;
+import java.util.Locale;
 import org.json.JSONObject;
 public final class SettingsActivity extends Activity {
   private LinearLayout rows;
-  private boolean changed = false;
+  private LinearLayout page;
+  private EditText filterInput;
+  private TextView noResults;
   private boolean themeChanged = false;
   private String snap = "";
+  private static final class SettingsLoadError implements Runnable {
+    private final WeakReference<SettingsActivity> owner;
+    private final String error;
+    SettingsLoadError(SettingsActivity owner, String error) {
+      this.owner = new WeakReference<SettingsActivity>(owner);
+      this.error = error;
+    }
+    @Override
+    public void run() {
+      SettingsActivity activity = owner.get();
+      if (activity != null && !activity.isFinishing() && !activity.isDestroyed()) {
+        Ui.alert(activity, "Settings file error", error, true);
+      }
+    }
+  }
   @Override
   protected void onCreate(Bundle savedInstanceState) {
     AppSettings.load(this);
     Ui.applyTheme(this);
     super.onCreate(savedInstanceState);
     Ui.bar(this);
+    page = new LinearLayout(this);
+    page.setOrientation(LinearLayout.VERTICAL);
+    page.setBackgroundColor(Theme.BG);
+    filterInput = new EditText(this);
+    filterInput.setSingleLine(true);
+    filterInput.setTextSize(14);
+    filterInput.setTextColor(Theme.TEXT);
+    filterInput.setHintTextColor(Theme.TEXT_DIM);
+    filterInput.setHint(Lang.t("Search settings"));
+    filterInput.setBackground(Theme.rounded(this, Theme.SURFACE, 10));
+    int searchPad = Theme.dp(this, 10);
+    filterInput.setPadding(searchPad, Theme.dp(this, 8), searchPad, Theme.dp(this, 8));
+    LinearLayout.LayoutParams searchLp = new LinearLayout.LayoutParams(
+      LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+    searchLp.setMargins(Theme.dp(this, 10), Theme.dp(this, 6), Theme.dp(this, 10), Theme.dp(this, 4));
+    page.addView(filterInput, searchLp);
     ScrollView scroll = new ScrollView(this);
     rows = new LinearLayout(this);
     rows.setOrientation(LinearLayout.VERTICAL);
     rows.setBackgroundColor(Theme.BG);
     scroll.addView(rows);
-    setContentView(scroll);
+    page.addView(scroll, new LinearLayout.LayoutParams(
+      LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+    setContentView(page);
     Ui.styleScroll(this, scroll);
+    filterInput.addTextChangedListener(new TextWatcher() {
+      @Override
+      public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+      @Override
+      public void onTextChanged(CharSequence s, int start, int before, int count) {}
+      @Override
+      public void afterTextChanged(Editable s) { filterRows(); }
+    });
     try {
       snap = AppSettings.get().toJson().toString();
     } catch (Exception e) {
@@ -37,6 +85,7 @@ public final class SettingsActivity extends Activity {
     }
     rebuild();
     applyKeepScreenOn();
+    showSettingsLoadError();
   }
   @Override
   public void onBackPressed() {
@@ -63,7 +112,7 @@ public final class SettingsActivity extends Activity {
     final AppSettings s = AppSettings.get();
     rows.setBackgroundColor(Theme.BG);
     rows.removeAllViews();
-    addHeader(Lang.t("Settings"), "v4.2.2");
+    addHeader(Lang.t("Settings"), "v5.0.0");
     rows.addView(actionBtn(Lang.t("Back without save"), Theme.DANGER, new Runnable() {
       @Override
       public void run() {
@@ -86,6 +135,15 @@ public final class SettingsActivity extends Activity {
         themeChanged = true;
       }
     }));
+    rows.addView(cycleBtn(Lang.t("Theme style: ")
+      + Lang.t(AppSettings.THEME_STYLE_NAMES[s.themeStyle]), new Runnable() {
+        @Override
+        public void run() {
+          s.themeStyle = (s.themeStyle + 1) % AppSettings.THEME_STYLE_NAMES.length;
+          Theme.applyAccent(s.accentColor, s.darkTheme);
+          themeChanged = true;
+        }
+      }));
     addHeader(Lang.t("Color"), null);
     rows.addView(actionBtn(Lang.t("Accent color: ") + AppSettings.ACCENT_NAMES[s.accentColor] + "   \u25cf",
       Theme.ACCENT, new Runnable() {
@@ -286,6 +344,9 @@ public final class SettingsActivity extends Activity {
         cycleOpenSize();
       }
     }));
+    rows.addView(ramSizeBtn("ZipOpen RAM limit: ", AppSettings.RAM_ZIP_OPEN, s));
+    rows.addView(ramSizeBtn("OpenAs RAM limit: ", AppSettings.RAM_OPEN_AS, s));
+    rows.addView(ramSizeBtn("Incoming RAM limit: ", AppSettings.RAM_INCOMING, s));
     addHeader(Lang.t("Navigation bar"), "Show, hide, rename, reorder chips  |  / is a chip");
     rows.addView(actionBtn(Lang.t("Edit navigation chips (") + countNav(s) + ")", Theme.ACCENT, new Runnable() {
       @Override
@@ -510,8 +571,7 @@ public final class SettingsActivity extends Activity {
             @Override
             public void run() {
               AppSettings.get().protectOn = false;
-              changed = true;
-              saveAndRebuild();
+                saveAndRebuild();
             }
           });
           return;
@@ -544,13 +604,13 @@ public final class SettingsActivity extends Activity {
         s.optNoProbe = !s.optNoProbe;
       }
     }));
-    rows.addView(toggleBtn(Lang.t("Disable heap / RAM"), s.optNoHeap, new Runnable() {
+    rows.addView(toggleBtn(Lang.t("Hide memory in Stats"), s.optNoHeap, new Runnable() {
       @Override
       public void run() {
         s.optNoHeap = !s.optNoHeap;
       }
     }));
-    rows.addView(toggleBtn(Lang.t("Compress image display"), s.imgCompress, new Runnable() {
+    rows.addView(toggleBtn(Lang.t("Reduce image preview RAM"), s.imgCompress, new Runnable() {
       @Override
       public void run() {
         s.imgCompress = !s.imgCompress;
@@ -587,6 +647,40 @@ public final class SettingsActivity extends Activity {
         Thumbs.clear();
       }
     }));
+    rows.addView(actionBtn(Lang.t("Thumbnail RAM cache: ") + thumbCacheLabel(s), Theme.ACCENT,
+      new Runnable() {
+        @Override
+        public void run() { cycleThumbCache(); }
+      }));
+    ZipBrowse.RamUsage ramUsage = ZipBrowse.ramUsage();
+    rows.addView(actionBtn(Lang.t("Clear RAM file cache") + ": "
+      + FileOps.humanSize(ramUsage.bytes) + " (" + ramUsage.entries + " entries)", Theme.ACCENT,
+      new Runnable() {
+        @Override
+        public void run() { confirmClearRamCache(); }
+      }));
+    rows.addView(toggleBtn(Lang.t("Defer thumbnails while scrolling"),
+      s.optDeferThumbsDuringScroll, new Runnable() {
+        @Override
+        public void run() {
+          s.optDeferThumbsDuringScroll = !s.optDeferThumbsDuringScroll;
+        }
+      }));
+    rows.addView(cycleBtn(Lang.t("Folder scan depth: ")
+      + AppSettings.FOLDER_SCAN_DEPTH_NAMES[s.folderScanDepthIdx], new Runnable() {
+        @Override
+        public void run() {
+          s.folderScanDepthIdx = (s.folderScanDepthIdx + 1) % AppSettings.FOLDER_SCAN_DEPTH_NAMES.length;
+          Stats.invalidateAll();
+        }
+      }));
+    rows.addView(toggleBtn(Lang.t("Cache folder scan results"), s.optCacheFolderScans, new Runnable() {
+      @Override
+      public void run() {
+        s.optCacheFolderScans = !s.optCacheFolderScans;
+        Stats.invalidateAll();
+      }
+    }));
     rows.addView(toggleBtn(Lang.t("Disable APK folder icons"), s.optNoPkgIcons, new Runnable() {
       @Override
       public void run() {
@@ -608,10 +702,22 @@ public final class SettingsActivity extends Activity {
         s.optNoHtml = !s.optNoHtml;
       }
     }));
-    rows.addView(toggleBtn(Lang.t("Disable logging"), s.optNoLog, new Runnable() {
+    rows.addView(toggleBtn(Lang.t("Disable operations log"), s.optNoLog, new Runnable() {
       @Override
       public void run() {
         s.optNoLog = !s.optNoLog;
+      }
+    }));
+    rows.addView(toggleBtn(Lang.t("Disable error logging"), s.optNoErrorLog, new Runnable() {
+      @Override
+      public void run() {
+        s.optNoErrorLog = !s.optNoErrorLog;
+      }
+    }));
+    rows.addView(toggleBtn(Lang.t("Disable crash logging"), s.optNoCrashLog, new Runnable() {
+      @Override
+      public void run() {
+        s.optNoCrashLog = !s.optNoCrashLog;
       }
     }));
     rows.addView(toggleBtn(Lang.t("Disable Info SHA256"), s.optNoSha256, new Runnable() {
@@ -686,7 +792,6 @@ public final class SettingsActivity extends Activity {
           public void run() {
             AppSettings.get().reset();
             Theme.applyAccent(AppSettings.get().accentColor, AppSettings.get().darkTheme);
-            changed = true;
             themeChanged = true;
             saveAndRebuild();
           }
@@ -699,6 +804,16 @@ public final class SettingsActivity extends Activity {
         onBackPressed();
       }
     }));
+    noResults = new TextView(this);
+    noResults.setText(Lang.t("No matching settings"));
+    noResults.setTextColor(Theme.TEXT_DIM);
+    noResults.setTextSize(14);
+    noResults.setGravity(Gravity.CENTER);
+    noResults.setPadding(Theme.dp(this, 16), Theme.dp(this, 24), Theme.dp(this, 16), Theme.dp(this, 24));
+    noResults.setTag("settings_empty");
+    noResults.setVisibility(View.GONE);
+    rows.addView(noResults);
+    filterRows();
   }
   private int[] accentSet(boolean lightVariant) {
     int off = lightVariant ? 2 : 0;
@@ -731,7 +846,6 @@ public final class SettingsActivity extends Activity {
         } else {
           Theme.applyAccent(w, s.darkTheme);
         }
-        changed = true;
         saveAndRebuild();
       }
     });
@@ -763,7 +877,6 @@ public final class SettingsActivity extends Activity {
           s.accentColor = Theme.ACCENTS.length;
           Theme.applyAccent(s.accentColor, s.darkTheme);
         }
-        changed = true;
         saveAndRebuild();
       }
     });
@@ -786,7 +899,6 @@ public final class SettingsActivity extends Activity {
         s.useCustomChrome = true;
         Theme.applyAccent(s.accentColor, s.darkTheme);
         themeChanged = true;
-        changed = true;
         saveAndRebuild();
       }
     });
@@ -857,7 +969,6 @@ public final class SettingsActivity extends Activity {
       @Override
       public boolean onLongClick(View v) {
         AppSettings.get().toggleExtGroup(kind);
-        changed = true;
         saveAndRebuild();
         Ui.toast(SettingsActivity.this, AppSettings.get().extGroupOn(kind) ? "ON" : "off");
         return true;
@@ -875,7 +986,6 @@ public final class SettingsActivity extends Activity {
       @Override
       public void on(String t) {
         AppSettings.get().setExtCsv(kind, t);
-        changed = true;
         saveAndRebuild();
       }
     });
@@ -943,8 +1053,7 @@ public final class SettingsActivity extends Activity {
             items.remove(idx);
           }
           AppSettings.get().setNavItems(items);
-          changed = true;
-          saveAndRebuild();
+            saveAndRebuild();
         }
       });
   }
@@ -966,7 +1075,6 @@ public final class SettingsActivity extends Activity {
             n.label = nm;
             n.path = path;
             AppSettings.get().setNavItems(items);
-            changed = true;
             saveAndRebuild();
           }
         });
@@ -996,7 +1104,6 @@ public final class SettingsActivity extends Activity {
             n.on = true;
             items.add(n);
             AppSettings.get().setNavItems(items);
-            changed = true;
             saveAndRebuild();
           }
         });
@@ -1009,11 +1116,133 @@ public final class SettingsActivity extends Activity {
     }
     return AppSettings.OPEN_SIZE_NAMES[s.openSize];
   }
+  private Button ramSizeBtn(String title, final int kind, final AppSettings s) {
+    return actionBtn(Lang.t(title) + ramSizeLabel(s, kind), Theme.ACCENT, new Runnable() {
+      @Override
+      public void run() { cycleRamLimit(kind); }
+    });
+  }
+  private String ramSizeLabel(AppSettings s, int kind) {
+    int idx = AppSettings.validRamSize(s.ramSizeIndex(kind));
+    if (idx == AppSettings.RAM_SIZE_NAMES.length - 1) {
+      return "Custom (" + FileOps.humanSize(s.ramLimit(kind)) + ")";
+    }
+    return AppSettings.RAM_SIZE_NAMES[idx];
+  }
+  private String ramSizeTitle(int kind) {
+    if (kind == AppSettings.RAM_ZIP_OPEN) {
+      return "ZipOpen RAM limit";
+    }
+    if (kind == AppSettings.RAM_OPEN_AS) {
+      return "OpenAs RAM limit";
+    }
+    return "Incoming RAM limit";
+  }
+  private String thumbCacheLabel(AppSettings s) {
+    int idx = s.thumbCacheIdx;
+    if (idx == AppSettings.THUMB_CACHE_NAMES.length - 1) {
+      long available = Thumbs.availableMemoryBytes(this);
+      int max = AppSettings.thumbCacheMaxForRam(available);
+      return Lang.t("Custom") + " (" + s.thumbCacheCount(available) + "/" + max + ")";
+    }
+    if (idx < 0 || idx >= AppSettings.THUMB_CACHE_COUNTS.length) {
+      idx = 2;
+    }
+    return AppSettings.THUMB_CACHE_NAMES[idx];
+  }
+  private void cycleThumbCache() {
+    final AppSettings s = AppSettings.get();
+    final int next = (s.thumbCacheIdx + 1) % AppSettings.THUMB_CACHE_NAMES.length;
+    if (next == AppSettings.THUMB_CACHE_NAMES.length - 1) {
+      final long available = Thumbs.availableMemoryBytes(this);
+      final int max = AppSettings.thumbCacheMaxForRam(available);
+      int current = s.thumbCacheCustom;
+      if (current > max) {
+        current = max;
+      }
+      Ui.input(this, Lang.t("Custom thumbnail cache count") + " (1-" + max + "):",
+        String.valueOf(current), new Ui.OnText() {
+          @Override
+          public void on(String text) {
+            int count;
+            try {
+              count = Integer.parseInt(text.trim());
+            } catch (Exception e) {
+              Ui.toast(SettingsActivity.this, Lang.t("Enter a whole number from 1 to") + " " + max);
+              return;
+            }
+            if (count < 1 || count > max) {
+              Ui.toast(SettingsActivity.this, Lang.t("Enter a whole number from 1 to") + " " + max);
+              return;
+            }
+            s.thumbCacheCustom = AppSettings.validThumbCacheCount(count);
+            s.thumbCacheIdx = next;
+            Thumbs.setCacheLimit(s.thumbCacheCount(Thumbs.availableMemoryBytes(SettingsActivity.this)));
+            saveAndRebuild();
+          }
+        });
+      return;
+    }
+    s.thumbCacheIdx = next;
+    Thumbs.setCacheLimit(s.thumbCacheCount(Thumbs.availableMemoryBytes(this)));
+    saveAndRebuild();
+  }
+  private void confirmClearRamCache() {
+    ZipBrowse.RamUsage usage = ZipBrowse.ramUsage();
+    String message = Lang.t("Clear RAM file cache?") + "\n"
+      + FileOps.humanSize(usage.bytes) + " / " + FileOps.humanSize(usage.limit)
+      + " (" + usage.entries + " entries). "
+      + Lang.t("Files pinned by active viewers will stay in RAM.");
+    Ui.confirm(this, message, new Runnable() {
+      @Override
+      public void run() {
+        ZipBrowse.RamClearResult result = ZipBrowse.clearRamCache();
+        String toast = Lang.t("RAM file cache cleared") + ": "
+          + FileOps.humanSize(result.removedBytes) + " (" + result.removedEntries + " entries)";
+        if (result.retainedEntries > 0) {
+          toast += "; " + Lang.t("Active entries retained") + ": "
+            + FileOps.humanSize(result.retainedBytes) + " (" + result.retainedEntries + ")";
+        }
+        Ui.toast(SettingsActivity.this, toast);
+        saveAndRebuild();
+      }
+    });
+  }
+  private void cycleRamLimit(final int kind) {
+    final AppSettings s = AppSettings.get();
+    final int next = (s.ramSizeIndex(kind) + 1) % AppSettings.RAM_SIZE_NAMES.length;
+    if (next == AppSettings.RAM_SIZE_NAMES.length - 1) {
+      Ui.input(this, Lang.t(ramSizeTitle(kind)) + " KB (max 16384):",
+        String.valueOf(s.ramSizeCustom(kind) / 1024L), new Ui.OnText() {
+          @Override
+          public void on(String t) {
+            long kb;
+            try {
+              kb = Long.parseLong(t.trim());
+            } catch (Exception e) {
+              kb = 1536L;
+            }
+            if (kb < 1L) {
+              kb = 1L;
+            }
+            if (kb > AppSettings.RAM_SIZE_MAX / 1024L) {
+              kb = AppSettings.RAM_SIZE_MAX / 1024L;
+            }
+            s.setRamSizeCustom(kind, kb * 1024L);
+            s.setRamSizeIndex(kind, next);
+            saveAndRebuild();
+          }
+        });
+      return;
+    }
+    s.setRamSizeIndex(kind, next);
+    saveAndRebuild();
+  }
   private void cycleOpenSize() {
     final AppSettings s = AppSettings.get();
     s.openSize = (s.openSize + 1) % AppSettings.OPEN_SIZE_NAMES.length;
     if (s.openSize == AppSettings.OPEN_SIZE_NAMES.length - 1) {
-      Ui.input(this, "Custom open size in KB:",
+      Ui.input(this, "Custom open size in KB (max 16384):",
         String.valueOf(Math.max(1L, s.openSizeCustom / 1024L)), new Ui.OnText() {
           @Override
           public void on(String t) {
@@ -1022,17 +1251,18 @@ public final class SettingsActivity extends Activity {
               if (kb < 1L) {
                 kb = 1L;
               }
+              if (kb > AppSettings.RAM_SIZE_MAX / 1024L) {
+                kb = AppSettings.RAM_SIZE_MAX / 1024L;
+              }
               s.openSizeCustom = kb * 1024L;
             } catch (Exception e) {
               s.openSizeCustom = 524288L;
             }
-            changed = true;
             saveAndRebuild();
           }
         });
       return;
     }
-    changed = true;
     saveAndRebuild();
   }
   private void editLockPass() {
@@ -1042,8 +1272,7 @@ public final class SettingsActivity extends Activity {
         @Override
         public void run() {
           s.setLockPass("");
-          changed = true;
-          saveAndRebuild();
+            saveAndRebuild();
           Ui.toast(SettingsActivity.this, "Password cleared");
         }
       });
@@ -1057,7 +1286,6 @@ public final class SettingsActivity extends Activity {
           return;
         }
         s.setLockPass(t);
-        changed = true;
         saveAndRebuild();
       }
     });
@@ -1085,8 +1313,7 @@ public final class SettingsActivity extends Activity {
                 return;
               }
               s.addProtect(t);
-              changed = true;
-              saveAndRebuild();
+                saveAndRebuild();
             }
           });
           return;
@@ -1105,14 +1332,12 @@ public final class SettingsActivity extends Activity {
                       return;
                     }
                     s.replaceProtect(path, t);
-                    changed = true;
-                    saveAndRebuild();
+                            saveAndRebuild();
                   }
                 });
               } else {
                 s.removeProtect(path);
-                changed = true;
-                saveAndRebuild();
+                    saveAndRebuild();
               }
             }
           });
@@ -1170,7 +1395,6 @@ public final class SettingsActivity extends Activity {
       if (path.equals(items.get(i).path)) {
         items.get(i).on = true;
         AppSettings.get().setNavItems(items);
-        changed = true;
         saveAndRebuild();
         Ui.toast(SettingsActivity.this, "Already in navigation");
         return;
@@ -1182,12 +1406,87 @@ public final class SettingsActivity extends Activity {
     n.on = true;
     items.add(n);
     AppSettings.get().setNavItems(items);
-    changed = true;
     saveAndRebuild();
     Ui.toast(this, "Added " + n.label);
   }
+  private boolean hasTag(View view, String prefix) {
+    Object tag = view.getTag();
+    return tag instanceof String && ((String) tag).startsWith(prefix);
+  }
+  private boolean settingMatches(View view, String query) {
+    CharSequence text = view instanceof TextView ? ((TextView) view).getText() : null;
+    Object tag = view.getTag();
+    String value = (text == null ? "" : text.toString()).toLowerCase(Locale.US);
+    String extra = "";
+    if (tag instanceof String) {
+      String raw = (String) tag;
+      int split = raw.indexOf('|');
+      extra = (split >= 0 ? raw.substring(split + 1) : raw).toLowerCase(Locale.US);
+    }
+    return value.contains(query) || extra.contains(query);
+  }
+  private void filterRows() {
+    if (rows == null) {
+      return;
+    }
+    String query = filterInput == null ? "" : filterInput.getText().toString().trim().toLowerCase(Locale.US);
+    int count = rows.getChildCount();
+    if (query.length() == 0) {
+      for (int i = 0; i < count; i++) {
+        View child = rows.getChildAt(i);
+        child.setVisibility(hasTag(child, "settings_empty") ? View.GONE : View.VISIBLE);
+      }
+      return;
+    }
+    boolean found = false;
+    int i = 0;
+    while (i < count) {
+      View child = rows.getChildAt(i);
+      if (hasTag(child, "settings_empty")) {
+        i++;
+        continue;
+      }
+      if (!hasTag(child, "settings_header|")) {
+        boolean match = settingMatches(child, query);
+        child.setVisibility(match ? View.VISIBLE : View.GONE);
+        found = found || match;
+        i++;
+        continue;
+      }
+      int end = i + 1;
+      while (end < count && !hasTag(rows.getChildAt(end), "settings_header|")
+          && !hasTag(rows.getChildAt(end), "settings_empty")) {
+        end++;
+      }
+      boolean heading = settingMatches(child, query);
+      boolean rowMatch = false;
+      int j;
+      for (j = i + 1; j < end; j++) {
+        View item = rows.getChildAt(j);
+        if (hasTag(item, "settings_sub|") && settingMatches(item, query)) {
+          heading = true;
+        } else if (!hasTag(item, "settings_sub|") && settingMatches(item, query)) {
+          rowMatch = true;
+        }
+      }
+      boolean section = heading || rowMatch;
+      child.setVisibility(section ? View.VISIBLE : View.GONE);
+      for (j = i + 1; j < end; j++) {
+        View item = rows.getChildAt(j);
+        boolean visible = hasTag(item, "settings_sub|")
+          ? section : heading || settingMatches(item, query);
+        item.setVisibility(visible ? View.VISIBLE : View.GONE);
+      }
+      found = found || section;
+      i = end;
+    }
+    if (noResults != null) {
+      noResults.setVisibility(found ? View.GONE : View.VISIBLE);
+    }
+  }
   private void addHeader(String title, String sub) {
     TextView t = new TextView(this);
+    t.setTag("settings_header|" + title);
     t.setText(title);
     t.setTextColor(Theme.ACCENT);
     t.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
@@ -1196,6 +1495,7 @@ public final class SettingsActivity extends Activity {
     rows.addView(t);
     if (sub != null) {
       TextView sv = new TextView(this);
+      sv.setTag("settings_sub|" + sub);
       sv.setText(sub);
       sv.setTextColor(Theme.TEXT_DIM);
       sv.setTextSize(10);
@@ -1209,7 +1509,6 @@ public final class SettingsActivity extends Activity {
       @Override
       public void onClick(View v) {
         flip.run();
-        changed = true;
         saveAndRebuild();
       }
     });
@@ -1221,7 +1520,6 @@ public final class SettingsActivity extends Activity {
       @Override
       public void onClick(View v) {
         cycle.run();
-        changed = true;
         saveAndRebuild();
       }
     });
@@ -1292,8 +1590,7 @@ public final class SettingsActivity extends Activity {
             items.remove(idx);
           }
           AppSettings.writeTabs(SettingsActivity.this, items);
-          changed = true;
-          saveAndRebuild();
+            saveAndRebuild();
         }
       });
   }
@@ -1313,7 +1610,6 @@ public final class SettingsActivity extends Activity {
             t.name = nm;
             t.path = path;
             AppSettings.writeTabs(SettingsActivity.this, items);
-            changed = true;
             saveAndRebuild();
           }
         });
@@ -1338,7 +1634,6 @@ public final class SettingsActivity extends Activity {
             t.path = path;
             items.add(t);
             AppSettings.writeTabs(SettingsActivity.this, items);
-            changed = true;
             saveAndRebuild();
           }
         });
@@ -1357,16 +1652,20 @@ public final class SettingsActivity extends Activity {
     startActivity(i);
   }
   private void saveAndRebuild() {
-    changed = true;
     if (themeChanged) {
       themeChanged = false;
       Ui.bar(this);
       Ui.applyKeepScreen(this);
+      page.setBackgroundColor(Theme.BG);
+      filterInput.setTextColor(Theme.TEXT);
+      filterInput.setHintTextColor(Theme.TEXT_DIM);
+      filterInput.setBackground(Theme.rounded(this, Theme.SURFACE, 10));
     }
     rebuild();
   }
   private Button mkBtn(String label, int color) {
     Button b = Ui.btn(this, label, color);
+    b.setTag("settings_item|" + label);
     b.setGravity(Gravity.CENTER_VERTICAL | Gravity.LEFT);
     int ph = Theme.dp(this, 14);
     b.setPadding(ph, 0, ph, 0);
@@ -1378,7 +1677,7 @@ public final class SettingsActivity extends Activity {
   }
   private void showHelp() {
     Ui.alert(this, "Help",
-      "File Manager help\nBrowse\n  Tap selects a file or folder. Double-tap opens it.\n  Row menu (vertical dots) shows commands for one item.\n  Multi-select: tap several rows, then the dots on a selected row.\n  Pull down at the top of the list to refresh.\n  Tap the path bar to type a path. Long-press the path for Settings.\nSearch\n  Matches names in this folder and subfolders.\n  Enable * glob for wildcards (* and ?).\nTabs and marks\n  + adds a tab. Long-press a tab to rename, change path, move or close.\n  Tabs are saved to tabs.txt.\n  Marks (bookmarks) are chips under the navigation bar.\nArchives\n  Pack to ZIP / TAR / TAR.GZ. Archives go to APP_DATA/.../Archives.\n  Double-tap zip/tar/tar.gz to browse. Open a file inside to edit; Save writes it back.\n  Extract or Copy to... writes files out.\nProtect\n  Settings > Safety. Default trees: app data and APP_DATA.\n  The path list can be edited. SHA-256 lock password guards those settings.\n  Terminal rm/mv/mkdir/touch/cp refuse protected paths.\nHTML\n  Local viewer. Downloads go to APP_DATA/.../DownloadedFiles.\n  Pages can pick a file. Other apps can VIEW/SEND html or text into this app.\nTerminal\n  Built-in shell: cd, cd.., ls, cat, rm, cp, mv, mkdir, help.\nLogs\n  ops.log in cache (optional). ErrorLog_/CrashLog_ timestamps always in APP_DATA.\nHide UI\n  Hide Term, Notes, Stats and Log buttons on the action panel.\nUSB\n  Get USB IDs (demo) lists real /storage and /mnt/media_rw volume paths.\n  Tap a volume to add it to the navigation clip.\nFile types\n  Long-press a file-type row in Settings to disable that extension group.",
+      "File Manager help\nBrowse\n  Tap selects a file or folder. Double-tap opens it.\n  Row menu (vertical dots) shows commands for one item.\n  Multi-select: tap several rows, then the dots on a selected row.\n  Pull down at the top of the list to refresh.\n  Tap the path bar to type a path. Long-press the path for Settings.\nSearch\n  Matches names in this folder and subfolders.\n  Enable * glob for wildcards (* and ?).\nTabs and marks\n  + adds a tab. Long-press a tab to rename, change path, move or close.\n  Tabs are saved to tabs.txt.\n  Marks (bookmarks) are chips under the navigation bar.\nArchives\n  Pack to ZIP / TAR / TAR.GZ. Archives go to APP_DATA/.../Archives.\n  Double-tap zip/tar/tar.gz to browse. Open a file inside to edit; Save writes it back.\n  Extract or Copy to... writes files out.\nProtect\n  Settings > Safety. Default trees: app data and APP_DATA.\n  The path list can be edited. SHA-256 lock password guards those settings.\n  Terminal rm/mv/mkdir/touch/cp refuse protected paths.\nHTML\n  Local viewer. Downloads go to APP_DATA/.../DownloadedFiles.\n  Pages can pick a file. Other apps can VIEW/SEND html or text into this app.\nTerminal\n  Built-in shell: cd, cd.., ls, cat, rm, cp, mv, mkdir, help.\nLogs\n  ops.log is optional in cache; ErrorLog_/CrashLog_ are in app files and can be disabled separately.\nSettings search\n  Type a word to filter by option or section; clear the field to restore all settings.\nHide UI\n  Hide Term, Notes, Stats and Log buttons on the action panel.\nUSB\n  Get USB IDs (demo) lists real /storage and /mnt/media_rw volume paths.\n  Tap a volume to add it to the navigation clip.\nFile types\n  Long-press a file-type row in Settings to disable that extension group.",
       true);
   }
   private void backupMenu() {
@@ -1410,14 +1709,14 @@ public final class SettingsActivity extends Activity {
       : "Export failed");
   }
   private void doImport() {
-    boolean ok = AppSettings.get().importFromPublic(SettingsActivity.this);
-    if (ok) {
+    String error = AppSettings.get().importFromPublic(SettingsActivity.this);
+    if (error == null) {
       finishAffinity();
       Process.killProcess(Process.myPid());
       System.exit(0);
       return;
     }
-    Ui.toast(this, "Import failed (file missing or bad)");
+    Ui.alert(this, "Import failed", error, true);
   }
   private void pickUa() {
     final AppSettings s = AppSettings.get();
@@ -1426,8 +1725,7 @@ public final class SettingsActivity extends Activity {
         @Override
         public void onPick(int w) {
           s.htmlUaMode = w;
-          changed = true;
-          if (w == 3) {
+            if (w == 3) {
             Ui.input(SettingsActivity.this, "Custom User-Agent", s.htmlUaCustom, new Ui.OnText() {
               @Override
               public void on(String text) {
@@ -1440,6 +1738,13 @@ public final class SettingsActivity extends Activity {
           saveAndRebuild();
         }
       });
+  }
+  private void showSettingsLoadError() {
+    final String error = AppSettings.takeLoadError();
+    if (error == null) {
+      return;
+    }
+    page.postDelayed(new SettingsLoadError(this, error), 200L);
   }
   private void applyKeepScreenOn() {
     rows.setKeepScreenOn(AppSettings.get().keepScreenOn);

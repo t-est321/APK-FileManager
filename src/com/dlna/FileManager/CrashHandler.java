@@ -1,7 +1,5 @@
 package com.dlna.FileManager;
 import android.content.Context;
-import java.io.PrintWriter;
-import java.io.StringWriter;
 final class CrashHandler {
   private CrashHandler() {}
   static void install(Context c) {
@@ -25,11 +23,7 @@ final class CrashHandler {
     @Override
     public void uncaughtException(Thread t, Throwable e) {
       try {
-        StringWriter sw = new StringWriter();
-        e.printStackTrace(new PrintWriter(sw));
-        String body = "crash thread=" + (t == null ? "?" : t.getName()) + "\n" + sw.toString();
-        OpLog.writeFatal(app, true, body, e);
-        OpLog.add(app, "C", body, e);
+        OpLog.add(app, "C", "crash thread=" + (t == null ? "?" : t.getName()), e);
       } catch (Throwable ignored) {}
       if (prev != null) {
         prev.uncaughtException(t, e);

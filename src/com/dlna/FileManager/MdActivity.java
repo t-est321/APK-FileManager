@@ -15,6 +15,8 @@ import android.widget.TextView;
 import java.io.File;
 public final class MdActivity extends Activity {
   private File file;
+  private String ramKey;
+  private boolean ramPinned;
   private LinearLayout root;
   @Override
   protected void onCreate(Bundle b) {
@@ -23,6 +25,9 @@ public final class MdActivity extends Activity {
     super.onCreate(b);
     String path = getIntent().getStringExtra("path");
     file = new File(path == null ? "" : path);
+    ramKey = getIntent().getStringExtra("ram");
+    ramPinned = ramKey != null && ramKey.length() > 0;
+    final byte[] ram = ZipBrowse.getRam(ramKey);
     Ui.bar(this);
     root = new LinearLayout(this);
     root.setOrientation(LinearLayout.VERTICAL);
@@ -51,14 +56,30 @@ public final class MdActivity extends Activity {
       public void onClick(View v) {
         Intent i = new Intent(MdActivity.this, EditorActivity.class);
         i.putExtra("path", file.getAbsolutePath());
-        startActivity(i);
+        boolean pinned = false;
+        if (ramKey != null) {
+          pinned = ZipBrowse.pinRam(ramKey);
+          if (!pinned) {
+            Ui.toast(MdActivity.this, "RAM data unavailable");
+            return;
+          }
+          i.putExtra("ram", ramKey);
+        }
+        try {
+          startActivity(i);
+        } catch (Exception e) {
+          if (pinned) {
+            ZipBrowse.unpinRam(ramKey);
+          }
+          Ui.toast(MdActivity.this, "Open failed");
+        }
       }
     });
     root.addView(edit);
     setContentView(root);
     String src = "";
     try {
-      src = FileOps.readString(file);
+      src = ram == null ? FileOps.readString(file) : new String(ram, "UTF-8");
     } catch (Exception ignored) {}
     MdDraw.fill(this, box, src, file.getParentFile());
   }
@@ -72,6 +93,10 @@ public final class MdActivity extends Activity {
     Ui.dismissOpen(this);
     recycleBitmaps(root);
     root = null;
+    if (ramPinned) {
+      ZipBrowse.unpinRam(ramKey);
+      ramPinned = false;
+    }
     super.onDestroy();
   }
   private static void recycleBitmaps(View v) {

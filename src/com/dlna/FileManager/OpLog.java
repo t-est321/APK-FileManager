@@ -39,9 +39,17 @@ final class OpLog {
       return;
     }
     boolean skipOps = false;
+    boolean skipError = false;
+    boolean skipCrash = false;
     try {
-      skipOps = AppSettings.get().optNoLog;
+      AppSettings s = AppSettings.get();
+      skipOps = s.optNoLog;
+      skipError = s.optNoErrorLog;
+      skipCrash = s.optNoCrashLog;
     } catch (Exception ignored) {}
+    if (("E".equals(level) && skipError) || ("C".equals(level) && skipCrash)) {
+      return;
+    }
     String extra = "";
     if (t != null) {
       extra = ": " + t.getClass().getSimpleName();
@@ -110,6 +118,12 @@ final class OpLog {
     if (c == null) {
       return;
     }
+    try {
+      AppSettings s = AppSettings.get();
+      if (crash ? s.optNoCrashLog : s.optNoErrorLog) {
+        return;
+      }
+    } catch (Exception ignored) {}
     String stamp = new SimpleDateFormat("yyyy.MM.dd-HH-mm-ss", Locale.US).format(new Date());
     String name = (crash ? "CrashLog_" : "ErrorLog_") + stamp + ".log";
     StringBuilder sb = new StringBuilder();

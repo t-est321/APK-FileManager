@@ -5,30 +5,23 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
 final class SoftBmp {
-  private final LinkedHashMap<String, WeakReference<Bitmap>> map;
-  SoftBmp(final int max) {
-    map = new LinkedHashMap<String, WeakReference<Bitmap>>(max, 0.75f, true) {
-      @Override
-      protected boolean removeEldestEntry(Map.Entry<String, WeakReference<Bitmap>> e) {
-        return size() > max;
-      }
-    };
+  private final LinkedHashMap<String, Object> map;
+  private final boolean strong;
+  private int max;
+  SoftBmp(int capacity) {
+    this(capacity, false);
   }
-  private static void drop(WeakReference<Bitmap> r) {
-    if (r == null) {
-      return;
-    }
-    Bitmap b = r.get();
-    if (b != null && !b.isRecycled()) {
-      b.recycle();
-    }
+  SoftBmp(int capacity, boolean strong) {
+    max = Math.max(1, capacity);
+    this.strong = strong;
+    map = new LinkedHashMap<String, Object>(max, 0.75f, true);
   }
   synchronized Bitmap get(String key) {
-    WeakReference<Bitmap> r = map.get(key);
-    if (r == null) {
+    Object value = map.get(key);
+    if (value == null) {
       return null;
     }
-    Bitmap b = r.get();
+    Bitmap b = strong ? (Bitmap) value : (Bitmap) ((WeakReference<?>) value).get();
     if (b == null || b.isRecycled()) {
       map.remove(key);
       return null;
@@ -39,13 +32,27 @@ final class SoftBmp {
     if (key == null || b == null || b.isRecycled()) {
       return;
     }
-    map.put(key, new WeakReference<Bitmap>(b));
+    map.put(key, strong ? b : new WeakReference<Bitmap>(b));
+    trim();
+  }
+  synchronized void setMax(int capacity) {
+    max = Math.max(1, capacity);
+    trim();
+  }
+  synchronized int size() {
+    return map.size();
+  }
+  private void trim() {
+    while (map.size() > max) {
+      Iterator<Map.Entry<String, Object>> it = map.entrySet().iterator();
+      if (!it.hasNext()) {
+        return;
+      }
+      it.next();
+      it.remove();
+    }
   }
   synchronized void clear() {
-    Iterator<WeakReference<Bitmap>> it = map.values().iterator();
-    while (it.hasNext()) {
-      drop(it.next());
-    }
     map.clear();
   }
 }

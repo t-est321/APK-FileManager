@@ -36,12 +36,13 @@ final class Theme {
     if (st != null && st.customAccent != 0) {
       custom = st.customAccent;
     }
+    boolean modern = st != null && st.themeStyle == 1;
     if (dark) {
-      BG = 0xFF000000;
-      SURFACE = 0xFF141C26;
-      SURFACE_HI = 0xFF243140;
-      TEXT = 0xFFF3F7FB;
-      TEXT_DIM = 0xFF8FA3B6;
+      BG = modern ? 0xFF0B1220 : 0xFF000000;
+      SURFACE = modern ? 0xFF111A2E : 0xFF141C26;
+      SURFACE_HI = modern ? 0xFF1D2A40 : 0xFF243140;
+      TEXT = modern ? 0xFFF1F5F9 : 0xFFF3F7FB;
+      TEXT_DIM = modern ? 0xFF9AAAC0 : 0xFF8FA3B6;
       if (preset) {
         ACCENT = set[0];
         ACCENT_SOFT = set[1];
@@ -50,11 +51,11 @@ final class Theme {
         ACCENT_SOFT = mix(custom, 0xFF000000, 45);
       }
     } else {
-      BG = 0xFFF4F6F9;
+      BG = modern ? 0xFFF5F7FB : 0xFFF4F6F9;
       SURFACE = 0xFFFFFFFF;
-      SURFACE_HI = 0xFFE7EDF4;
-      TEXT = 0xFF121A22;
-      TEXT_DIM = 0xFF5A6C7E;
+      SURFACE_HI = modern ? 0xFFEBF0F7 : 0xFFE7EDF4;
+      TEXT = modern ? 0xFF152238 : 0xFF121A22;
+      TEXT_DIM = modern ? 0xFF617287 : 0xFF5A6C7E;
       if (preset) {
         ACCENT = set[2];
         ACCENT_SOFT = set[3];

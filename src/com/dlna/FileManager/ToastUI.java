@@ -9,6 +9,10 @@ import android.widget.Toast;
 final class ToastUI {
   private ToastUI() {}
   static void showT(Context c, String m) {
+    Context app = c == null ? null : c.getApplicationContext();
+    if (app != null) {
+      c = app;
+    }
     Toast t = Toast.makeText(c, m, Toast.LENGTH_SHORT);
     View v = t.getView();
     if (v != null) {
