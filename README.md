@@ -19,11 +19,11 @@ Lightweight Android file manager. Java 7, no XML layouts, no AppCompat.
 
 ## Screenshot
 
-![Screenshot](screenshot_1.png)
+![Screenshot](screenshot-1.png)
 
-![Screenshot2](screenshot_2.png)
+![Screenshot2](screenshot-2.png)
 
-![Screenshot3](screenshot_3.png)
+![Screenshot3](screenshot-3.png)
 
 ---
 
