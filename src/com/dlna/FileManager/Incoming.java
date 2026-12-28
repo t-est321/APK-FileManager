@@ -29,6 +29,8 @@ final class Incoming {
       }
       in = c.getContentResolver().openInputStream(uri);
       return readLimited(in, max);
+    } catch (OutOfMemoryError e) {
+      return null;
     } catch (Exception e) {
       OpLog.err(c, "incoming ram", e);
       return null;
@@ -44,6 +46,8 @@ final class Incoming {
     try {
       in = new FileInputStream(src);
       return readLimited(in, max);
+    } catch (OutOfMemoryError e) {
+      return null;
     } catch (Exception e) {
       return null;
     } finally {

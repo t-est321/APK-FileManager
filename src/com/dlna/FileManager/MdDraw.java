@@ -862,8 +862,13 @@ final class MdDraw {
     }
     try {
       BitmapFactory.Options o = new BitmapFactory.Options();
-      o.inSampleSize = 2;
-      o.inPreferredConfig = Bitmap.Config.RGB_565;
+      if (AppSettings.get().mdImageCompress) {
+        o.inSampleSize = 2;
+        o.inPreferredConfig = Bitmap.Config.RGB_565;
+      } else {
+        o.inSampleSize = 1;
+        o.inPreferredConfig = Bitmap.Config.ARGB_8888;
+      }
       return BitmapFactory.decodeFile(f.getAbsolutePath(), o);
     } catch (Throwable t) {
       return null;

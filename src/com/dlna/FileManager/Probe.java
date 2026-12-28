@@ -201,7 +201,6 @@ final class Probe {
     HashSet<String> seen = new HashSet<String>();
     addVol(out, seen, Environment.getExternalStorageDirectory());
     addKids(out, seen, new File("/storage"), new String[]{"emulated", "self", "0"});
-    addKids(out, seen, new File("/mnt/media_rw"), null);
     String[] extra = {
       "/mnt/usb", "/mnt/sdcard", "/mnt/extSdCard", "/mnt/external_sd",
       "/mnt/expand", "/storage/sdcard1", "/storage/usbdisk", "/storage/usbotg"
@@ -286,7 +285,7 @@ final class Probe {
           int i;
           for (i = 0; i < vols.size(); i++) {
             StorageVolume vol = (StorageVolume) vols.get(i);
-            if (vol == null || vol.isPrimary()) {
+            if (vol == null || vol.isPrimary() || !vol.isRemovable()) {
               continue;
             }
             String st = vol.getState();
@@ -294,17 +293,7 @@ final class Probe {
                 && !Environment.MEDIA_MOUNTED_READ_ONLY.equals(st)) {
               continue;
             }
-            File dir = volumeFile(vol);
-            if (dir == null) {
-              continue;
-            }
-            String p = dir.getAbsolutePath();
-            if (p.indexOf("/emulated") >= 0 || p.endsWith("/self")) {
-              continue;
-            }
-            if (seen.add(p)) {
-              out.add(dir);
-            }
+            addUsbCandidate(out, seen, volumeFile(vol), false);
           }
         }
       } catch (Throwable ignored) {}
@@ -315,40 +304,127 @@ final class Probe {
         if (dirs != null) {
           int i;
           for (i = 0; i < dirs.length; i++) {
-            File root = volumeRoot(dirs[i]);
-            if (root == null) {
-              continue;
-            }
-            String p = root.getAbsolutePath();
-            if (p.indexOf("/emulated") >= 0 || p.endsWith("/self") || "/storage/0".equals(p)) {
-              continue;
-            }
-            if (seen.add(p)) {
-              out.add(root);
-            }
+            addUsbCandidate(out, seen, volumeRoot(dirs[i]), true);
           }
         }
       } catch (Throwable ignored) {}
     }
+    addUsbChildren(out, seen, new File("/storage"));
+    addKnownUsbPaths(out, seen);
+    addUsbEnvironment(out, seen);
     if (out.size() == 0 && c != null && Build.VERSION.SDK_INT < 24) {
-      addStorageManager(c, out, seen);
+      ArrayList<File> legacy = new ArrayList<File>();
+      addStorageManager(c, legacy, new HashSet<String>());
+      int i;
+      for (i = 0; i < legacy.size(); i++) {
+        addUsbCandidate(out, seen, legacy.get(i), true);
+      }
     }
     return out.toArray(new File[out.size()]);
   }
+  private static void addUsbCandidate(List<File> out, HashSet<String> seen, File f,
+      boolean requirePresent) {
+    if (f == null) {
+      return;
+    }
+    String p = f.getAbsolutePath();
+    if (p.indexOf("/emulated") >= 0 || p.startsWith("/storage/self")
+        || "/storage/0".equals(p) || p.startsWith("/mnt/media_rw/")) {
+      return;
+    }
+    if (requirePresent && (!f.exists() || !f.isDirectory())) {
+      return;
+    }
+    if (seen.add(p)) {
+      out.add(f);
+    }
+  }
+  private static void addUsbChildren(List<File> out, HashSet<String> seen, File parent) {
+    File[] children = parent.listFiles();
+    if (children == null) {
+      return;
+    }
+    int i;
+    for (i = 0; i < children.length; i++) {
+      File child = children[i];
+      String name = child.getName();
+      if ("emulated".equals(name) || "self".equals(name) || "0".equals(name)) {
+        continue;
+      }
+      addUsbCandidate(out, seen, child, true);
+    }
+  }
+  private static void addKnownUsbPaths(List<File> out, HashSet<String> seen) {
+    String[] paths = {
+      "/mnt/usb", "/mnt/extSdCard", "/mnt/external_sd",
+      "/storage/sdcard1", "/storage/usbdisk", "/storage/usbotg"
+    };
+    int i;
+    for (i = 0; i < paths.length; i++) {
+      addUsbCandidate(out, seen, new File(paths[i]), true);
+    }
+  }
+  private static void addUsbEnvironment(List<File> out, HashSet<String> seen) {
+    String[] keys = new String[]{"SECONDARY_STORAGE", "EXTERNAL_SDCARD_STORAGE", "EXTERNAL_SD_STORAGE"};
+    int k;
+    for (k = 0; k < keys.length; k++) {
+      String value = System.getenv(keys[k]);
+      if (value == null || value.length() == 0) {
+        continue;
+      }
+      String[] paths = value.split(":");
+      int i;
+      for (i = 0; i < paths.length; i++) {
+        if (paths[i].length() > 0) {
+          addUsbCandidate(out, seen, new File(paths[i]), true);
+        }
+      }
+    }
+  }
   private static File volumeFile(StorageVolume vol) {
+    String path = null;
     try {
       Object d = vol.getClass().getMethod("getDirectory").invoke(vol);
       if (d instanceof File) {
-        return (File) d;
+        path = ((File) d).getAbsolutePath();
       }
     } catch (Throwable ignored) {}
+    if (path == null || path.length() == 0) {
+      try {
+        Object p = vol.getClass().getMethod("getPath").invoke(vol);
+        if (p instanceof String) {
+          path = (String) p;
+        }
+      } catch (Throwable ignored) {}
+    }
+    String uuid = null;
     try {
-      Object p = vol.getClass().getMethod("getPath").invoke(vol);
-      if (p instanceof String && ((String) p).length() > 0) {
-        return new File((String) p);
+      Object value = vol.getClass().getMethod("getUuid").invoke(vol);
+      if (value instanceof String) {
+        uuid = (String) value;
       }
     } catch (Throwable ignored) {}
-    return null;
+    String publicPath = publicVolumePath(path, uuid);
+    if (publicPath == null && uuid != null && uuid.length() > 0 && uuid.indexOf('/') < 0) {
+      publicPath = "/storage/" + uuid;
+    }
+    return publicPath == null ? null : new File(publicPath);
+  }
+  static String publicVolumePath(String path, String uuid) {
+    if (path == null || path.length() == 0) {
+      return null;
+    }
+    if (path.startsWith("/mnt/media_rw/")) {
+      String id = uuid;
+      if (id == null || id.length() == 0 || id.indexOf('/') >= 0) {
+        id = new File(path).getName();
+      }
+      if (id.length() == 0 || ".".equals(id) || "..".equals(id)) {
+        return null;
+      }
+      return "/storage/" + id;
+    }
+    return path;
   }
   private static void addEnv(List<File> out, HashSet<String> seen) {
     String[] keys = new String[]{"SECONDARY_STORAGE", "EXTERNAL_SDCARD_STORAGE", "EXTERNAL_SD_STORAGE"};
@@ -393,19 +469,33 @@ final class Probe {
     } catch (Throwable ignored) {}
   }
   private static String volumePath(Object vol) {
+    String path = null;
     try {
       Object p = vol.getClass().getMethod("getPath").invoke(vol);
       if (p instanceof String) {
-        return (String) p;
+        path = (String) p;
       }
     } catch (Throwable ignored) {}
+    if (path == null || path.length() == 0) {
+      try {
+        Object d = vol.getClass().getMethod("getDirectory").invoke(vol);
+        if (d instanceof File) {
+          path = ((File) d).getAbsolutePath();
+        }
+      } catch (Throwable ignored) {}
+    }
+    String uuid = null;
     try {
-      Object d = vol.getClass().getMethod("getDirectory").invoke(vol);
-      if (d instanceof File) {
-        return ((File) d).getAbsolutePath();
+      Object value = vol.getClass().getMethod("getUuid").invoke(vol);
+      if (value instanceof String) {
+        uuid = (String) value;
       }
     } catch (Throwable ignored) {}
-    return null;
+    String publicPath = publicVolumePath(path, uuid);
+    if (publicPath == null && uuid != null && uuid.length() > 0 && uuid.indexOf('/') < 0) {
+      publicPath = "/storage/" + uuid;
+    }
+    return publicPath;
   }
   static boolean isSystemPath(String p) {
     if (p == null) {
@@ -415,6 +505,17 @@ final class Probe {
       return true;
     }
     return p.equals("/sys") || p.startsWith("/sys/");
+  }
+  static boolean isUsbPath(File path, File[] volumes) {
+    if (path == null || volumes == null) {
+      return false;
+    }
+    for (int i = 0; i < volumes.length; i++) {
+      if (volumes[i] != null && FileOps.under(path, volumes[i])) {
+        return true;
+      }
+    }
+    return false;
   }
   static File[] forPath(Context c, String dirPath) {
     if ("/data".equals(dirPath)) {

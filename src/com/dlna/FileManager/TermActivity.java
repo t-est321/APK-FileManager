@@ -17,6 +17,18 @@ public final class TermActivity extends Activity {
   private TextView out;
   private EditText in;
   private ScrollView sc;
+  static String ramOutput() {
+    return TermOutput.text();
+  }
+  static int ramOutputChars() {
+    return TermOutput.length();
+  }
+  static void clearRamOutput() {
+    TermOutput.clear();
+  }
+  private static void appendRamOutput(String text) {
+    TermOutput.append(text);
+  }
   private final Runnable jumpRun = new Runnable() {
     @Override
     public void run() {
@@ -61,6 +73,7 @@ public final class TermActivity extends Activity {
     clear.setOnClickListener(new View.OnClickListener() {
       @Override
       public void onClick(View v) {
+        clearRamOutput();
         out.setText("");
         prompt();
       }
@@ -123,7 +136,12 @@ public final class TermActivity extends Activity {
     setContentView(root);
     Ui.bar(this);
     CrashHandler.install(this);
-    out.setText("FileManager shell. Type help or help ls.\n");
+    if (ramOutputChars() == 0) {
+      appendRamOutput("FileManager shell. Type help or help ls.\n");
+    } else if (!ramOutput().endsWith("\n")) {
+      appendRamOutput("\n");
+    }
+    out.setText(ramOutput());
     prompt();
     OpLog.info(this, "term open " + sh.cwd.getAbsolutePath());
   }
@@ -136,27 +154,30 @@ public final class TermActivity extends Activity {
     super.onDestroy();
   }
   private void prompt() {
-    out.append(sh.cwd.getAbsolutePath() + " $ ");
+    appendRamOutput(sh.cwd.getAbsolutePath() + " $ ");
+    out.setText(ramOutput());
     jump();
   }
   private void runLine() {
     String line = in.getText().toString();
     in.setText("");
-    out.append(line + "\n");
+    appendRamOutput(line + "\n");
     String res = sh.exec(line);
     if ("\u0004".equals(res)) {
+      out.setText(ramOutput());
       finish();
       return;
     }
     if ("\u000c".equals(res)) {
+      clearRamOutput();
       out.setText("");
       prompt();
       return;
     }
     if (res != null && res.length() > 0) {
-      out.append(res);
+      appendRamOutput(res);
       if (!res.endsWith("\n")) {
-        out.append("\n");
+        appendRamOutput("\n");
       }
     }
     prompt();

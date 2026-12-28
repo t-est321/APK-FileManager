@@ -1,5 +1,6 @@
 package com.dlna.FileManager;
 import android.app.Activity;
+import android.app.Dialog;
 import android.content.Intent;
 import android.os.Bundle;
 import android.os.Environment;
@@ -9,6 +10,8 @@ import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.CompoundButton;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -112,7 +115,7 @@ public final class SettingsActivity extends Activity {
     final AppSettings s = AppSettings.get();
     rows.setBackgroundColor(Theme.BG);
     rows.removeAllViews();
-    addHeader(Lang.t("Settings"), "v5.0.0");
+    addHeader(Lang.t("Settings"), "v5.0.1");
     rows.addView(actionBtn(Lang.t("Back without save"), Theme.DANGER, new Runnable() {
       @Override
       public void run() {
@@ -294,6 +297,13 @@ public final class SettingsActivity extends Activity {
       @Override
       public void run() { s.hideInfo = !s.hideInfo; }
     }));
+    addHeader(Lang.t("Action buttons"), "Checkboxes show or hide actions; menu options reorder or remove them");
+    rows.addView(actionBtn(Lang.t("Edit action buttons (") + s.actionButtons().size() + ")", Theme.ACCENT, new Runnable() {
+      @Override
+      public void run() {
+        editActionButtons();
+      }
+    }));
     addHeader(Lang.t("Interface"), "Fonts, icons, row details");
     rows.addView(cycleBtn(Lang.t("List font: ") + AppSettings.FONT_NAMES[s.listFont], new Runnable() {
       @Override
@@ -332,6 +342,13 @@ public final class SettingsActivity extends Activity {
         s.mediaPreview = !s.mediaPreview;
       }
     }));
+    rows.addView(toggleBtn(Lang.t("Show music artwork in file list"), s.showMusicArt, new Runnable() {
+      @Override
+      public void run() {
+        s.showMusicArt = !s.showMusicArt;
+        Thumbs.clear();
+      }
+    }));
     rows.addView(toggleBtn(Lang.t("Open binary files"), s.openBinary, new Runnable() {
       @Override
       public void run() {
@@ -366,13 +383,19 @@ public final class SettingsActivity extends Activity {
         findDevices();
       }
     }));
-    rows.addView(actionBtn(Lang.t("Get USB IDs") + " (demo)", Theme.GOOD, new Runnable() {
+    rows.addView(actionBtn(Lang.t("Get USB IDs"), Theme.GOOD, new Runnable() {
       @Override
       public void run() {
         showUsbIds();
       }
     }));
     addHeader(Lang.t("Tabs"), "Saved in tabs.txt  |  reorder and edit paths");
+    rows.addView(actionBtn(Lang.t("Save tabs every: ") + s.tabSaveSeconds + " seconds", Theme.ACCENT, new Runnable() {
+      @Override
+      public void run() {
+        chooseTabSaveInterval();
+      }
+    }));
     rows.addView(actionBtn(Lang.t("Edit tabs (") + countTabs() + ")", Theme.ACCENT, new Runnable() {
       @Override
       public void run() {
@@ -617,6 +640,30 @@ public final class SettingsActivity extends Activity {
         Thumbs.clear();
       }
     }));
+    rows.addView(toggleBtn(Lang.t("Compress local Markdown images"), s.mdImageCompress, new Runnable() {
+      @Override
+      public void run() {
+        s.mdImageCompress = !s.mdImageCompress;
+      }
+    }));
+    rows.addView(actionBtn(Lang.t("Disable RAM size limit") + ": " + (s.ramLimitOff ? "ON" : "off"),
+      s.ramLimitOff ? Theme.DANGER : Theme.ACCENT, new Runnable() {
+        @Override
+        public void run() {
+          if (s.ramLimitOff) {
+            s.ramLimitOff = false;
+            saveAndRebuild();
+            return;
+          }
+          Ui.confirm(SettingsActivity.this, Lang.t("Only for devices with a large amount of RAM. Disabling the configured file-size limits can cause out-of-memory errors. Continue?"), new Runnable() {
+            @Override
+            public void run() {
+              s.ramLimitOff = true;
+              saveAndRebuild();
+            }
+          });
+        }
+      }));
     rows.addView(toggleBtn(Lang.t("Icon / SVG gradient"), s.iconGradient, new Runnable() {
       @Override
       public void run() {
@@ -700,6 +747,18 @@ public final class SettingsActivity extends Activity {
       @Override
       public void run() {
         s.optNoHtml = !s.optNoHtml;
+      }
+    }));
+    rows.addView(actionBtn(Lang.t("Clear terminal output from RAM"), Theme.ACCENT, new Runnable() {
+      @Override
+      public void run() {
+        Ui.confirm(SettingsActivity.this, Lang.t("Clear the terminal output kept in RAM?"), new Runnable() {
+          @Override
+          public void run() {
+            TermActivity.clearRamOutput();
+            Ui.toast(SettingsActivity.this, "Terminal output cleared");
+          }
+        });
       }
     }));
     rows.addView(toggleBtn(Lang.t("Disable operations log"), s.optNoLog, new Runnable() {
@@ -1008,6 +1067,203 @@ public final class SettingsActivity extends Activity {
             Ui.toast(SettingsActivity.this, ok ? "SVG icon for ." + ext : "SVG load failed");
           }
         });
+      }
+    });
+  }
+  private void chooseTabSaveInterval() {
+    final AppSettings s = AppSettings.get();
+    String[] labels = new String[AppSettings.TAB_SAVE_SECONDS.length];
+    int[] colors = new int[labels.length];
+    int i;
+    for (i = 0; i < labels.length; i++) {
+      labels[i] = AppSettings.TAB_SAVE_SECONDS[i] + " " + Lang.t("seconds");
+      colors[i] = Theme.ACCENT;
+    }
+    Ui.menu(this, Lang.t("Save tabs.txt every"), labels, colors, new Ui.OnPick() {
+      @Override
+      public void onPick(int which) {
+        if (which < 0 || which >= AppSettings.TAB_SAVE_SECONDS.length) {
+          return;
+        }
+        s.tabSaveSeconds = AppSettings.TAB_SAVE_SECONDS[which];
+        saveAndRebuild();
+      }
+    });
+  }
+  private void editActionButtons() {
+    final AppSettings s = AppSettings.get();
+    final java.util.List<String> items = s.actionButtons();
+    final Dialog[] editor = new Dialog[1];
+    LinearLayout box = Ui.box(this, Lang.t("Action buttons"));
+    TextView help = Ui.text(this,
+      Lang.t("Use each checkbox to show or hide an action. Use its menu to reorder or remove it."),
+      Theme.TEXT_DIM, 12, false);
+    help.setPadding(0, 0, 0, Theme.dp(this, 8));
+    box.addView(help);
+    LinearLayout list = new LinearLayout(this);
+    list.setOrientation(LinearLayout.VERTICAL);
+    for (int i = 0; i < items.size(); i++) {
+      final int index = i;
+      final String id = items.get(i);
+      LinearLayout row = new LinearLayout(this);
+      row.setGravity(Gravity.CENTER_VERTICAL);
+      row.setPadding(Theme.dp(this, 6), Theme.dp(this, 2), Theme.dp(this, 4), Theme.dp(this, 2));
+      row.setBackground(Theme.rounded(this, Theme.SURFACE_HI, 10));
+      LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+      rowLp.setMargins(0, Theme.dp(this, 3), 0, Theme.dp(this, 3));
+      CheckBox check = Ui.customCheckBox(this, AppSettings.actionButtonLabel(id),
+        s.actionButtonEnabled(id));
+      check.setLayoutParams(new LinearLayout.LayoutParams(0,
+        LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+      check.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+        @Override
+        public void onCheckedChanged(CompoundButton button, boolean checked) {
+          s.setActionButtonEnabled(id, checked);
+          saveAndRebuild();
+        }
+      });
+      row.addView(check);
+      Button options = Ui.btn(this, "\u22ee", Theme.ACCENT);
+      options.setTextSize(19);
+      options.setContentDescription(Lang.t("Action options"));
+      options.setOnClickListener(new View.OnClickListener() {
+        @Override
+        public void onClick(View v) {
+          actionButtonMenu(items, index, editor[0]);
+        }
+      });
+      LinearLayout.LayoutParams optionsLp = new LinearLayout.LayoutParams(
+        Theme.dp(this, 44), LinearLayout.LayoutParams.WRAP_CONTENT);
+      row.addView(options, optionsLp);
+      list.addView(row, rowLp);
+    }
+    if (items.size() == 0) {
+      TextView empty = Ui.text(this, Lang.t("No action buttons"), Theme.TEXT_DIM, 13, false);
+      empty.setPadding(Theme.dp(this, 6), Theme.dp(this, 8), Theme.dp(this, 6), Theme.dp(this, 8));
+      list.addView(empty);
+    }
+    final int maxH = Math.max(Theme.dp(this, 240),
+      (getResources().getDisplayMetrics().heightPixels * 3) / 5);
+    ScrollView scroll = new ScrollView(this) {
+      @Override
+      protected void onMeasure(int width, int height) {
+        super.onMeasure(width, View.MeasureSpec.makeMeasureSpec(maxH, View.MeasureSpec.AT_MOST));
+      }
+    };
+    scroll.setFillViewport(false);
+    Ui.styleScroll(this, scroll);
+    scroll.addView(list);
+    box.addView(scroll, new LinearLayout.LayoutParams(
+      LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+    Button add = Ui.btn(this, Lang.t("Add built-in action"), Theme.GOOD);
+    add.setOnClickListener(new View.OnClickListener() {
+      @Override
+      public void onClick(View v) {
+        addActionButton(items, editor[0]);
+      }
+    });
+    addActionDialogButton(box, add);
+    Button restore = Ui.btn(this, Lang.t("Restore default order"), Theme.TEXT);
+    restore.setOnClickListener(new View.OnClickListener() {
+      @Override
+      public void onClick(View v) {
+        s.resetActionButtons();
+        saveAndRebuild();
+        if (editor[0] != null) {
+          editor[0].dismiss();
+        }
+        editActionButtons();
+      }
+    });
+    addActionDialogButton(box, restore);
+    Button close = Ui.btn(this, Lang.t("Close"), Theme.TEXT_DIM);
+    close.setOnClickListener(new View.OnClickListener() {
+      @Override
+      public void onClick(View v) {
+        if (editor[0] != null) {
+          editor[0].dismiss();
+        }
+      }
+    });
+    addActionDialogButton(box, close);
+    editor[0] = Ui.showBox(this, box);
+  }
+  private void addActionDialogButton(LinearLayout box, Button button) {
+    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+      LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+    lp.setMargins(0, Theme.dp(this, 4), 0, 0);
+    box.addView(button, lp);
+  }
+  private void actionButtonMenu(final java.util.List<String> items, final int index,
+      final Dialog editor) {
+    if (index < 0 || index >= items.size()) {
+      return;
+    }
+    Ui.menu(this, Lang.t(AppSettings.actionButtonLabel(items.get(index))),
+      new String[]{Lang.t("Move up"), Lang.t("Move down"), Lang.t("Remove")},
+      new int[]{Theme.TEXT, Theme.TEXT, Theme.DANGER}, new Ui.OnPick() {
+        @Override
+        public void onPick(int which) {
+          String id = items.get(index);
+          boolean changed = false;
+          if (which == 0 && index > 0) {
+            items.remove(index);
+            items.add(index - 1, id);
+            changed = true;
+          } else if (which == 1 && index < items.size() - 1) {
+            items.remove(index);
+            items.add(index + 1, id);
+            changed = true;
+          } else if (which == 2) {
+            items.remove(index);
+            changed = true;
+          }
+          if (changed) {
+            AppSettings.get().setActionButtons(items);
+            saveAndRebuild();
+            if (editor != null) {
+              editor.dismiss();
+            }
+            editActionButtons();
+          }
+        }
+      });
+  }
+  private void addActionButton(final java.util.List<String> items, final Dialog editor) {
+    final java.util.ArrayList<String> missing = new java.util.ArrayList<String>();
+    java.util.ArrayList<String> labels = new java.util.ArrayList<String>();
+    java.util.ArrayList<Integer> colors = new java.util.ArrayList<Integer>();
+    int i;
+    for (i = 0; i < AppSettings.ACTION_BUTTON_IDS.length; i++) {
+      String id = AppSettings.ACTION_BUTTON_IDS[i];
+      if (!items.contains(id)) {
+        missing.add(id);
+        labels.add(Lang.t(AppSettings.ACTION_BUTTON_LABELS[i]));
+        colors.add(Integer.valueOf(Theme.GOOD));
+      }
+    }
+    if (missing.size() == 0) {
+      Ui.toast(this, Lang.t("All built-in actions are already listed"));
+      return;
+    }
+    int[] palette = new int[colors.size()];
+    for (i = 0; i < colors.size(); i++) {
+      palette[i] = colors.get(i).intValue();
+    }
+    Ui.menu(this, Lang.t("Add action"), labels.toArray(new String[labels.size()]), palette, new Ui.OnPick() {
+      @Override
+      public void onPick(int which) {
+        if (which < 0 || which >= missing.size()) {
+          return;
+        }
+        items.add(missing.get(which));
+        AppSettings.get().setActionButtons(items);
+        saveAndRebuild();
+        if (editor != null) {
+          editor.dismiss();
+        }
+        editActionButtons();
       }
     });
   }
@@ -1369,7 +1625,7 @@ public final class SettingsActivity extends Activity {
   private void showUsbIds() {
     final File[] found = Probe.usbVolumes(this);
     if (found.length == 0) {
-      Ui.toast(this, "No USB/MicroSD volumes");
+      Ui.toast(this, Lang.t("No USB/MicroSD volumes"));
       return;
     }
     String[] names = new String[found.length];
@@ -1378,7 +1634,7 @@ public final class SettingsActivity extends Activity {
       names[i] = found[i].getName() + "  " + found[i].getAbsolutePath();
       colors[i] = Theme.GOOD;
     }
-    Ui.menu(this, "USB / MicroSD IDs", names, colors, new Ui.OnPick() {
+    Ui.menu(this, Lang.t("USB / MicroSD IDs"), names, colors, new Ui.OnPick() {
       @Override
       public void onPick(int w) {
         if (w < 0 || w >= found.length) {
@@ -1677,7 +1933,7 @@ public final class SettingsActivity extends Activity {
   }
   private void showHelp() {
     Ui.alert(this, "Help",
-      "File Manager help\nBrowse\n  Tap selects a file or folder. Double-tap opens it.\n  Row menu (vertical dots) shows commands for one item.\n  Multi-select: tap several rows, then the dots on a selected row.\n  Pull down at the top of the list to refresh.\n  Tap the path bar to type a path. Long-press the path for Settings.\nSearch\n  Matches names in this folder and subfolders.\n  Enable * glob for wildcards (* and ?).\nTabs and marks\n  + adds a tab. Long-press a tab to rename, change path, move or close.\n  Tabs are saved to tabs.txt.\n  Marks (bookmarks) are chips under the navigation bar.\nArchives\n  Pack to ZIP / TAR / TAR.GZ. Archives go to APP_DATA/.../Archives.\n  Double-tap zip/tar/tar.gz to browse. Open a file inside to edit; Save writes it back.\n  Extract or Copy to... writes files out.\nProtect\n  Settings > Safety. Default trees: app data and APP_DATA.\n  The path list can be edited. SHA-256 lock password guards those settings.\n  Terminal rm/mv/mkdir/touch/cp refuse protected paths.\nHTML\n  Local viewer. Downloads go to APP_DATA/.../DownloadedFiles.\n  Pages can pick a file. Other apps can VIEW/SEND html or text into this app.\nTerminal\n  Built-in shell: cd, cd.., ls, cat, rm, cp, mv, mkdir, help.\nLogs\n  ops.log is optional in cache; ErrorLog_/CrashLog_ are in app files and can be disabled separately.\nSettings search\n  Type a word to filter by option or section; clear the field to restore all settings.\nHide UI\n  Hide Term, Notes, Stats and Log buttons on the action panel.\nUSB\n  Get USB IDs (demo) lists real /storage and /mnt/media_rw volume paths.\n  Tap a volume to add it to the navigation clip.\nFile types\n  Long-press a file-type row in Settings to disable that extension group.",
+      "File Manager help\nBrowse\n  Tap selects a file or folder. Double-tap opens it.\n  Row menu (vertical dots) shows commands for one item.\n  Multi-select: tap several rows, then the dots on a selected row.\n  Pull down at the top of the list to refresh.\n  Tap the path bar to type a path. Long-press the path for Settings.\nSearch\n  Matches names in this folder and subfolders.\n  Enable * glob for wildcards (* and ?).\nTabs and marks\n  + adds a tab. Long-press a tab to rename, change path, move or close.\n  Tabs are saved to tabs.txt.\n  Marks (bookmarks) are chips under the navigation bar.\nArchives\n  Pack to ZIP / TAR / TAR.GZ. Archives go to APP_DATA/.../Archives.\n  Double-tap zip/tar/tar.gz to browse. Open a file inside to edit; Save writes it back.\n  Extract or Copy to... writes files out.\nProtect\n  Settings > Safety. Default trees: app data and APP_DATA.\n  The path list can be edited. SHA-256 lock password guards those settings.\n  Terminal rm/mv/mkdir/touch/cp refuse protected paths.\nHTML\n  Local viewer. Downloads go to APP_DATA/.../DownloadedFiles.\n  Pages can pick a file. Other apps can VIEW/SEND html or text into this app.\nTerminal\n  Built-in shell: cd, cd.., ls, cat, rm, cp, mv, mkdir, help.\nLogs\n  ops.log is optional in cache; ErrorLog_/CrashLog_ are in app files and can be disabled separately.\nSettings search\n  Type a word to filter by option or section; clear the field to restore all settings.\nHide UI\n  Hide Term, Notes, Stats and Log buttons on the action panel.\nUSB\n  Get USB IDs checks mounted removable volumes and public /storage paths (Android 13 compatible).\n  Tap a volume to add it to the navigation chips.\nFile types\n  Long-press a file-type row in Settings to disable that extension group. Unknown extensions and disabled groups open as text.",
       true);
   }
   private void backupMenu() {

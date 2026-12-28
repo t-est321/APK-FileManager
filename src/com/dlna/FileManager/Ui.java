@@ -1,12 +1,22 @@
 package com.dlna.FileManager;
 import android.app.Activity;
 import android.app.Dialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.ColorFilter;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.PixelFormat;
+import android.graphics.Rect;
+import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
 import android.os.Build;
 import android.view.Gravity;
 import android.view.View;
@@ -14,6 +24,7 @@ import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -29,6 +40,9 @@ final class Ui {
   }
   interface OnPick {
     void onPick(int which);
+  }
+  interface OnDelete {
+    void on(boolean permanent);
   }
   private static final ArrayList<WeakReference<Dialog>> OPEN = new ArrayList<WeakReference<Dialog>>();
   private static final ArrayList<BgJob> BG = new ArrayList<BgJob>();
@@ -221,6 +235,113 @@ final class Ui {
     }
     return t;
   }
+  static CheckBox customCheckBox(Context c, String label, boolean checked) {
+    CheckBox box = new CheckBox(c);
+    box.setText(Lang.t(label));
+    box.setTextColor(Theme.TEXT);
+    box.setTextSize(14);
+    box.setMinHeight(Theme.dp(c, 44));
+    box.setButtonDrawable(new ActionCheckDrawable(c));
+    if (Build.VERSION.SDK_INT >= 21) {
+      box.setButtonTintList(null);
+    }
+    box.setChecked(checked);
+    return box;
+  }
+  private static final class ActionCheckDrawable extends Drawable {
+    private final Context context;
+    private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private boolean checked;
+    private int alpha = 255;
+    private ColorFilter filter;
+    ActionCheckDrawable(Context context) {
+      this.context = context;
+    }
+    @Override
+    public void draw(Canvas canvas) {
+      Rect bounds = getBounds();
+      float size = Math.min(bounds.width(), bounds.height()) - Theme.dp(context, 4);
+      if (size <= 0f) {
+        return;
+      }
+      float left = bounds.left + (bounds.width() - size) * 0.5f;
+      float top = bounds.top + (bounds.height() - size) * 0.5f;
+      RectF rect = new RectF(left, top, left + size, top + size);
+      float radius = Theme.dp(context, 4);
+      paint.setColorFilter(filter);
+      paint.setStyle(Paint.Style.FILL);
+      paint.setColor(checked ? Theme.ACCENT : Theme.SURFACE);
+      paint.setAlpha(alpha);
+      canvas.drawRoundRect(rect, radius, radius, paint);
+      paint.setStyle(Paint.Style.STROKE);
+      paint.setStrokeWidth(Theme.dp(context, 1));
+      paint.setColor(checked ? Theme.ACCENT : Theme.TEXT_DIM);
+      paint.setAlpha(alpha);
+      canvas.drawRoundRect(rect, radius, radius, paint);
+      if (checked) {
+        Path mark = new Path();
+        mark.moveTo(left + size * 0.22f, top + size * 0.52f);
+        mark.lineTo(left + size * 0.43f, top + size * 0.72f);
+        mark.lineTo(left + size * 0.79f, top + size * 0.30f);
+        paint.setColor(checkMarkColor());
+        paint.setAlpha(alpha);
+        paint.setStrokeWidth(Theme.dp(context, 2));
+        paint.setStrokeCap(Paint.Cap.ROUND);
+        paint.setStrokeJoin(Paint.Join.ROUND);
+        canvas.drawPath(mark, paint);
+      }
+    }
+    private int checkMarkColor() {
+      int color = Theme.ACCENT;
+      int r = (color >> 16) & 255;
+      int g = (color >> 8) & 255;
+      int b = color & 255;
+      int luminance = (299 * r + 587 * g + 114 * b) / 1000;
+      return luminance > 150 ? Color.BLACK : Color.WHITE;
+    }
+    @Override
+    protected boolean onStateChange(int[] state) {
+      boolean next = false;
+      for (int i = 0; i < state.length; i++) {
+        if (state[i] == android.R.attr.state_checked) {
+          next = true;
+          break;
+        }
+      }
+      if (next != checked) {
+        checked = next;
+        invalidateSelf();
+        return true;
+      }
+      return false;
+    }
+    @Override
+    public boolean isStateful() {
+      return true;
+    }
+    @Override
+    public int getIntrinsicWidth() {
+      return Theme.dp(context, 24);
+    }
+    @Override
+    public int getIntrinsicHeight() {
+      return Theme.dp(context, 24);
+    }
+    @Override
+    public void setAlpha(int value) {
+      alpha = value;
+      invalidateSelf();
+    }
+    @Override
+    public void setColorFilter(ColorFilter value) {
+      filter = value;
+      invalidateSelf();
+    }
+    @Override
+    public int getOpacity() {
+      return PixelFormat.TRANSLUCENT;
+    }
+  }
   static Dialog showBox(Context c, View root) {
     pruneOpen();
     Dialog d = new Dialog(c);
@@ -291,6 +412,78 @@ final class Ui {
       LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
     final Dialog[] hd = new Dialog[1];
     b.addView(btnRow(c, hd, new String[]{"OK"}, new int[]{Theme.ACCENT}, null));
+    hd[0] = showBox(c, b);
+  }
+  static void deleteConfirm(Context c, String msg, final OnDelete cb) {
+    LinearLayout b = box(c, null);
+    b.addView(text(c, msg, Theme.TEXT_DIM, 14, false));
+    CheckBox permanent = customCheckBox(c, "Delete permanently", false);
+    b.addView(permanent);
+    final CheckBox check = permanent;
+    final Dialog[] hd = new Dialog[1];
+    b.addView(btnRow(c, hd, new String[]{"Yes", "No"},
+      new int[]{Theme.DANGER, Theme.TEXT_DIM}, new OnPick() {
+        @Override
+        public void onPick(int which) {
+          if (which == 0 && cb != null) {
+            cb.on(check.isChecked());
+          }
+        }
+      }));
+    hd[0] = showBox(c, b);
+  }
+  static void report(final Context c, final String title, final String msg) {
+    LinearLayout b = box(c, title);
+    TextView m = text(c, msg == null ? "" : msg, Theme.TEXT, 12, false);
+    m.setTypeface(Typeface.MONOSPACE);
+    m.setTextIsSelectable(true);
+    final int maxH = Math.max(Theme.dp(c, 200),
+      (c.getResources().getDisplayMetrics().heightPixels * 3) / 5);
+    ScrollView sc = new ScrollView(c) {
+      @Override
+      protected void onMeasure(int w, int h) {
+        super.onMeasure(w, View.MeasureSpec.makeMeasureSpec(maxH, View.MeasureSpec.AT_MOST));
+      }
+    };
+    sc.setFillViewport(false);
+    styleScroll(c, sc);
+    sc.addView(m);
+    b.addView(sc, new LinearLayout.LayoutParams(
+      LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+    LinearLayout actions = new LinearLayout(c);
+    actions.setPadding(0, Theme.dp(c, 10), 0, 0);
+    final Dialog[] hd = new Dialog[1];
+    Button copy = btn(c, Lang.t("Copy"), Theme.ACCENT);
+    Button close = btn(c, Lang.t("Close"), Theme.TEXT_DIM);
+    LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+    cp.setMargins(Theme.dp(c, 2), 0, Theme.dp(c, 2), 0);
+    LinearLayout.LayoutParams cl = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+    cl.setMargins(Theme.dp(c, 2), 0, Theme.dp(c, 2), 0);
+    copy.setLayoutParams(cp);
+    close.setLayoutParams(cl);
+    copy.setOnClickListener(new View.OnClickListener() {
+      @Override
+      public void onClick(View v) {
+        try {
+          ClipboardManager cm = (ClipboardManager) c.getSystemService(Context.CLIPBOARD_SERVICE);
+          cm.setPrimaryClip(ClipData.newPlainText(title, msg == null ? "" : msg));
+          toast(c, Lang.t("Report copied"));
+        } catch (Exception e) {
+          toast(c, Lang.t("Copy failed"));
+        }
+      }
+    });
+    close.setOnClickListener(new View.OnClickListener() {
+      @Override
+      public void onClick(View v) {
+        if (hd[0] != null) {
+          hd[0].dismiss();
+        }
+      }
+    });
+    actions.addView(copy);
+    actions.addView(close);
+    b.addView(actions);
     hd[0] = showBox(c, b);
   }
   static void confirm(Context c, String msg, final Runnable yes) {
@@ -733,5 +926,20 @@ final class Ui {
     dots.setVisibility(View.GONE);
     dots.setOnClickListener(null);
     return r;
+  }
+  static void rowSelection(Context c, View row, int titleColor, boolean selected) {
+    if (!(row instanceof LinearLayout)) {
+      return;
+    }
+    LinearLayout r = (LinearLayout) row;
+    if (r.getChildCount() < 4) {
+      return;
+    }
+    LinearLayout col = (LinearLayout) r.getChildAt(2);
+    if (col.getChildCount() > 0 && col.getChildAt(0) instanceof TextView) {
+      ((TextView) col.getChildAt(0)).setTextColor(titleColor);
+    }
+    r.setBackground(selected ? Theme.rounded(c, Theme.SEL, 14)
+      : Theme.rounded(c, Theme.SURFACE, 12));
   }
 }

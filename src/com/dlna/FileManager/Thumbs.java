@@ -124,7 +124,7 @@ final class Thumbs {
     if (scrolling && settings.optDeferThumbsDuringScroll) {
       return;
     }
-    if (k != FileGlyph.IMG && k != FileGlyph.VIDEO && k != FileGlyph.APK) {
+    if (k != FileGlyph.IMG && k != FileGlyph.VIDEO && k != FileGlyph.APK && k != FileGlyph.AUDIO) {
       return;
     }
     ensureInit();
@@ -226,6 +226,11 @@ final class Thumbs {
       } catch (OutOfMemoryError e) {
         return null;
       }
+    } else if (kind == FileGlyph.AUDIO) {
+      raw = audioArtwork(path);
+      if (raw == null) {
+        return null;
+      }
     } else {
       MediaMetadataRetriever mmr = new MediaMetadataRetriever();
       java.io.FileInputStream fis = null;
@@ -275,6 +280,49 @@ final class Thumbs {
       }
     }
     return raw;
+  }
+  private static Bitmap audioArtwork(String path) {
+    MediaMetadataRetriever mmr = new MediaMetadataRetriever();
+    java.io.FileInputStream fis = null;
+    byte[] art = null;
+    try {
+      fis = new java.io.FileInputStream(path);
+      mmr.setDataSource(fis.getFD());
+      art = mmr.getEmbeddedPicture();
+    } catch (Exception e) {
+      try {
+        mmr.setDataSource(path);
+        art = mmr.getEmbeddedPicture();
+      } catch (Exception ignored) {
+        return null;
+      }
+    } finally {
+      if (fis != null) {
+        try {
+          fis.close();
+        } catch (Exception ignored) {}
+      }
+      try {
+        mmr.release();
+      } catch (Exception ignored) {}
+    }
+    if (art == null || art.length == 0 || art.length > 8388608) {
+      return null;
+    }
+    BitmapFactory.Options bounds = new BitmapFactory.Options();
+    bounds.inJustDecodeBounds = true;
+    BitmapFactory.decodeByteArray(art, 0, art.length, bounds);
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+      return null;
+    }
+    BitmapFactory.Options options = new BitmapFactory.Options();
+    options.inSampleSize = FileOps.sampleSize(bounds.outWidth, bounds.outHeight, target() * 2);
+    options.inPreferredConfig = Bitmap.Config.RGB_565;
+    try {
+      return BitmapFactory.decodeByteArray(art, 0, art.length, options);
+    } catch (OutOfMemoryError e) {
+      return null;
+    }
   }
   private static Bitmap decodePath(String path, BitmapFactory.Options o) {
     java.io.FileInputStream in = null;

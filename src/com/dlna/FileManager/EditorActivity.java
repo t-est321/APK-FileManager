@@ -32,6 +32,8 @@ public final class EditorActivity extends Activity {
   private TextView gutter;
   private TextView status;
   private Button saveBtn;
+  private Button undoBtn;
+  private Button redoBtn;
   private LinearLayout findRow;
   private EditText findBox;
   private boolean loaded = false;
@@ -85,14 +87,16 @@ public final class EditorActivity extends Activity {
     title.setSingleLine(true);
     title.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
     row.addView(title, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-    row.addView(tool("Undo", new View.OnClickListener() {
+    undoBtn = tool("Undo", new View.OnClickListener() {
       @Override
       public void onClick(View v) { undo(); }
-    }));
-    row.addView(tool("Redo", new View.OnClickListener() {
+    });
+    row.addView(undoBtn);
+    redoBtn = tool("Redo", new View.OnClickListener() {
       @Override
       public void onClick(View v) { redo(); }
-    }));
+    });
+    row.addView(redoBtn);
     row.addView(tool("Find", new View.OnClickListener() {
       @Override
       public void onClick(View v) {
@@ -174,7 +178,7 @@ public final class EditorActivity extends Activity {
     editor.addTextChangedListener(new TextWatcher() {
       @Override
       public void beforeTextChanged(CharSequence s, int a, int b, int c) {
-        if (loaded && rec && !truncated && s.length() < HUGE_CHARS) {
+        if (loaded && rec && !truncated && s.length() <= HUGE_CHARS) {
           pushUndo(s.toString());
         }
       }
@@ -188,9 +192,14 @@ public final class EditorActivity extends Activity {
       @Override
       public void afterTextChanged(Editable s) {
         if (loaded) {
-          if (!truncated && s.length() < HUGE_CHARS) {
+          if (!truncated && s.length() <= HUGE_CHARS) {
             refreshGutter();
+          } else if (!truncated) {
+            gutter.setVisibility(View.GONE);
+            undo.clear();
+            redo.clear();
           }
+          updateHistoryTools(!truncated && s.length() <= HUGE_CHARS);
           highlightFind();
           updateStatus();
         }
@@ -309,15 +318,16 @@ public final class EditorActivity extends Activity {
                 dirty = false;
                 undo.clear();
                 redo.clear();
-                if (truncated || text.length() >= HUGE_CHARS || !AppSettings.get().editorLineNo) {
+                if (truncated || text.length() > HUGE_CHARS || !AppSettings.get().editorLineNo) {
                   gutter.setVisibility(View.GONE);
                 }
+                updateHistoryTools(!truncated && text.length() <= HUGE_CHARS);
                 editor.setEnabled(!truncated);
                 editor.setFocusable(!truncated);
                 editor.setFocusableInTouchMode(!truncated);
                 editor.setCursorVisible(!truncated);
                 updateSaveBtn();
-                if (!truncated && text.length() < HUGE_CHARS && AppSettings.get().editorLineNo) {
+                if (!truncated && text.length() <= HUGE_CHARS && AppSettings.get().editorLineNo) {
                   refreshGutter();
                 }
                 updateStatus();
@@ -348,6 +358,16 @@ public final class EditorActivity extends Activity {
     Button b = Ui.btn(this, label, Theme.TEXT);
     b.setOnClickListener(l);
     return b;
+  }
+  private void updateHistoryTools(boolean enabled) {
+    if (undoBtn != null) {
+      undoBtn.setEnabled(enabled);
+      undoBtn.setAlpha(enabled ? 1f : 0.45f);
+    }
+    if (redoBtn != null) {
+      redoBtn.setEnabled(enabled);
+      redoBtn.setAlpha(enabled ? 1f : 0.45f);
+    }
   }
   private void pushUndo(String snap) {
     if (snap == null) {
@@ -386,7 +406,7 @@ public final class EditorActivity extends Activity {
     }
   }
   private void applyHist(ArrayList<String> from, ArrayList<String> to, String offMsg, String emptyMsg) {
-    if (truncated || editor.getText().length() >= HUGE_CHARS) {
+    if (truncated || editor.getText().length() > HUGE_CHARS) {
       Ui.toast(this, offMsg);
       return;
     }
@@ -510,6 +530,7 @@ public final class EditorActivity extends Activity {
       gutter.setVisibility(View.GONE);
       return;
     }
+    gutter.setVisibility(View.VISIBLE);
     int n = 1;
     CharSequence t = editor.getText();
     int cap = 8000;
@@ -553,7 +574,7 @@ public final class EditorActivity extends Activity {
       + (dirty ? "  *" : "") + "  " + FileOps.humanSize(ramKey != null ? ramLen : file.length())
       + (vis > 0 ? "  top " + vis : "")
       + (truncated ? "  truncated" : "")
-      + (t.length() >= HUGE_CHARS ? "  large" : ""));
+      + (t.length() > HUGE_CHARS ? "  large" : ""));
   }
   private void updateSaveBtn() {
     if (saveBtn != null) {

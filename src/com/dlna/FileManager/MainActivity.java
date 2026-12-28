@@ -47,6 +47,7 @@ public final class MainActivity extends Activity {
   private final List<String> labels = new ArrayList<String>();
   private boolean hasUp;
   private final Set<String> selected = new HashSet<String>();
+  private long selectedBytes;
   private final SimpleDateFormat fmt = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US);
   private File currentDir;
   private BaseAdapter adapter;
@@ -79,10 +80,13 @@ public final class MainActivity extends Activity {
   private boolean tabsReady = false;
   private static final HashMap<String, int[]> scrollAt = new HashMap<String, int[]>();
   private static final int SCROLL_MAX = 32;
-  private int lastTapPos = -1;
+  private String lastTapPath;
   private Handler tapH;
   private Thread statsWorker;
   private String pendingExternalRamKey;
+  private boolean storagePermissionPending;
+  private boolean allFilesAccessPromptShown;
+  private boolean waitingForAllFilesSettings;
   private Runnable tabsFlush;
   private static final class Tab {
     File dir;
@@ -148,6 +152,7 @@ public final class MainActivity extends Activity {
     buildUi();
     if (Build.VERSION.SDK_INT >= 23 && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
         != PackageManager.PERMISSION_GRANTED) {
+      storagePermissionPending = true;
       requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, 7);
     }
     TrashStore.migrate(getFilesDir());
@@ -350,10 +355,55 @@ public final class MainActivity extends Activity {
   }
   @Override
   public void onRequestPermissionsResult(int code, String[] p, int[] g) {
+    if (code == 7) {
+      storagePermissionPending = false;
+    }
     if (g.length > 0 && g[0] == PackageManager.PERMISSION_GRANTED) {
       refresh();
     } else {
       Ui.toast(this, "Storage permission denied");
+      if (code == 7) {
+        refresh();
+      }
+    }
+  }
+  private boolean hasAllFilesAccess() {
+    if (Build.VERSION.SDK_INT < 30) {
+      return true;
+    }
+    try {
+      java.lang.reflect.Method m = Environment.class.getMethod("isExternalStorageManager");
+      return Boolean.TRUE.equals(m.invoke(null));
+    } catch (Exception e) {
+      return false;
+    }
+  }
+  private void requestAllFilesAccess() {
+    if (Build.VERSION.SDK_INT < 30 || hasAllFilesAccess()) {
+      refresh();
+      return;
+    }
+    Ui.confirm(this, Lang.t("Android 11 and newer require All files access to browse this USB/SD volume. Open Settings?"),
+      new Runnable() {
+        @Override
+        public void run() {
+          openAllFilesAccessSettings();
+        }
+      });
+  }
+  private void openAllFilesAccessSettings() {
+    Intent appSettings = new Intent("android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION");
+    appSettings.setData(Uri.parse("package:" + getPackageName()));
+    try {
+      startActivity(appSettings);
+      waitingForAllFilesSettings = true;
+      return;
+    } catch (Exception ignored) {}
+    try {
+      startActivity(new Intent("android.settings.MANAGE_ALL_FILES_ACCESS_PERMISSION"));
+      waitingForAllFilesSettings = true;
+    } catch (Exception e) {
+      Ui.toast(this, Lang.t("Could not open All files access settings"));
     }
   }
   @Override
@@ -670,8 +720,10 @@ public final class MainActivity extends Activity {
             badge.setVisibility(View.GONE);
           }
         }
-        if (AppSettings.get().showIcons && !AppSettings.get().optNoThumbs && !isDir
-            && (kind == FileGlyph.IMG || kind == FileGlyph.VIDEO || kind == FileGlyph.APK)) {
+        AppSettings rowSettings = AppSettings.get();
+        if (rowSettings.showIcons && !rowSettings.optNoThumbs && !isDir
+            && (kind == FileGlyph.IMG || kind == FileGlyph.VIDEO || kind == FileGlyph.APK
+              || (kind == FileGlyph.AUDIO && rowSettings.showMusicArt))) {
           Thumbs.bind(MainActivity.this, Ui.iconView(row), f.getAbsolutePath(), kind);
         }
         if (!isUp) {
@@ -705,33 +757,53 @@ public final class MainActivity extends Activity {
     listView.setOnTouchListener(new View.OnTouchListener() {
       private final GestureDetector gd = new GestureDetector(MainActivity.this,
           new GestureDetector.SimpleOnGestureListener() {
+        private boolean doubleTapInProgress;
         @Override
         public boolean onDown(MotionEvent e) {
           return true;
         }
         @Override
         public boolean onSingleTapUp(MotionEvent e) {
-          lastTapPos = listView.pointToPosition((int) e.getX(), (int) e.getY());
+          if (doubleTapInProgress) {
+            return true;
+          }
+          int pos = listView.pointToPosition((int) e.getX(), (int) e.getY());
+          lastTapPath = pos >= 0 && pos < files.size() ? files.get(pos).getAbsolutePath() : null;
+          if (pos >= 0 && !hitDots(e, pos)) {
+            handleTap(pos);
+          }
           return true;
         }
         @Override
         public boolean onSingleTapConfirmed(MotionEvent e) {
-          int pos = listView.pointToPosition((int) e.getX(), (int) e.getY());
-          if (pos >= 0 && !hitDots(e, pos)) {
-            handleSingle(pos);
+          if (!doubleTapInProgress) {
+            lastTapPath = null;
           }
-          lastTapPos = -1;
           return true;
         }
         @Override
         public boolean onDoubleTap(MotionEvent e) {
+          doubleTapInProgress = true;
           int pos = listView.pointToPosition((int) e.getX(), (int) e.getY());
-          int first = lastTapPos;
-          lastTapPos = -1;
-          if (pos >= 0 && pos == first && !hitDots(e, pos)) {
-            handleDouble(pos);
-          } else if (first >= 0 && first < files.size()) {
-            handleSingle(first);
+          String firstPath = lastTapPath;
+          lastTapPath = null;
+          if (pos >= 0 && !hitDots(e, pos)) {
+            String path = files.get(pos).getAbsolutePath();
+            if (firstPath != null && firstPath.equals(path)) {
+              if (!isUp(pos)) {
+                handleDouble(pos);
+              }
+            } else if (firstPath != null || !isUp(pos)) {
+              handleTap(pos);
+            }
+          }
+          return true;
+        }
+        @Override
+        public boolean onDoubleTapEvent(MotionEvent e) {
+          int action = e.getActionMasked();
+          if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            doubleTapInProgress = false;
           }
           return true;
         }
@@ -770,65 +842,65 @@ public final class MainActivity extends Activity {
   private void rebuildActions() {
     actionsBlock.removeAllViews();
     AppSettings st = AppSettings.get();
-    ArrayList<Button> all = new ArrayList<Button>();
-    all.add(actBtn("New File", Theme.ACCENT, new View.OnClickListener() {
+    HashMap<String, Button> buttons = new HashMap<String, Button>();
+    buttons.put("new_file", actBtn("New File", Theme.ACCENT, new View.OnClickListener() {
       @Override
       public void onClick(View v) { createEntry(false); }
     }));
-    all.add(actBtn("New Folder", Theme.ACCENT, new View.OnClickListener() {
+    buttons.put("new_folder", actBtn("New Folder", Theme.ACCENT, new View.OnClickListener() {
       @Override
       public void onClick(View v) { createEntry(true); }
     }));
     if (!st.hideNotes) {
-      all.add(actBtn("Notes", Theme.GOOD, new View.OnClickListener() {
+      buttons.put("notes", actBtn("Notes", Theme.GOOD, new View.OnClickListener() {
         @Override
         public void onClick(View v) { openNotes(); }
       }));
     }
-    all.add(actBtn("Copy", Theme.ACCENT, new View.OnClickListener() {
+    buttons.put("copy", actBtn("Copy", Theme.ACCENT, new View.OnClickListener() {
       @Override
       public void onClick(View v) { copySelected(); }
     }));
-    all.add(actBtn("Move", Theme.ACCENT, new View.OnClickListener() {
+    buttons.put("move", actBtn("Move", Theme.ACCENT, new View.OnClickListener() {
       @Override
       public void onClick(View v) { moveSelected(); }
     }));
-    all.add(actBtn("Refresh", Theme.TEXT, new View.OnClickListener() {
+    buttons.put("refresh", actBtn("Refresh", Theme.TEXT, new View.OnClickListener() {
       @Override
       public void onClick(View v) {
         refresh();
         Ui.toast(MainActivity.this, "Refreshed");
       }
     }));
-    all.add(actBtn("Delete", Theme.DANGER, new View.OnClickListener() {
+    buttons.put("delete", actBtn("Delete", Theme.DANGER, new View.OnClickListener() {
       @Override
       public void onClick(View v) { deleteSelected(); }
     }));
-    all.add(actBtn("Trash", Theme.ACCENT, new View.OnClickListener() {
+    buttons.put("trash", actBtn("Trash", Theme.ACCENT, new View.OnClickListener() {
       @Override
       public void onClick(View v) {
         startActivity(new Intent(MainActivity.this, TrashActivity.class));
       }
     }));
     if (!st.hideTerm) {
-      all.add(actBtn("Term", Theme.GOOD, new View.OnClickListener() {
+      buttons.put("term", actBtn("Term", Theme.GOOD, new View.OnClickListener() {
         @Override
         public void onClick(View v) { openTerm(); }
       }));
     }
     if (!st.hideStats) {
-      all.add(actBtn("Stats", Theme.TEXT, new View.OnClickListener() {
+      buttons.put("stats", actBtn("Stats", Theme.TEXT, new View.OnClickListener() {
         @Override
         public void onClick(View v) { showStats(); }
       }));
     }
     if (!st.hideLog) {
-      all.add(actBtn("Log", Theme.TEXT, new View.OnClickListener() {
+      buttons.put("log", actBtn("Log", Theme.TEXT, new View.OnClickListener() {
         @Override
         public void onClick(View v) { showLog(); }
       }));
     }
-    all.add(actBtn("Settings", Theme.ACCENT, new View.OnClickListener() {
+    buttons.put("settings", actBtn("Settings", Theme.ACCENT, new View.OnClickListener() {
       @Override
       public void onClick(View v) {
         AppSettings s = AppSettings.get();
@@ -839,8 +911,46 @@ public final class MainActivity extends Activity {
         startActivityForResult(new Intent(MainActivity.this, SettingsActivity.class), 3);
       }
     }));
-    Button[] btns = all.toArray(new Button[all.size()]);
+    String actionError = st.actionButtonsError();
+    if (actionError != null) {
+      String unknownPrefix = "Unknown saved action: ";
+      String duplicatePrefix = "Duplicate saved action: ";
+      String unknownOffPrefix = "Unknown disabled action: ";
+      String duplicateOffPrefix = "Duplicate disabled action: ";
+      if (actionError.startsWith(unknownPrefix)) {
+        actionError = Lang.t(unknownPrefix) + actionError.substring(unknownPrefix.length());
+      } else if (actionError.startsWith(duplicatePrefix)) {
+        actionError = Lang.t(duplicatePrefix) + actionError.substring(duplicatePrefix.length());
+      } else if (actionError.startsWith(unknownOffPrefix)) {
+        actionError = Lang.t(unknownOffPrefix) + actionError.substring(unknownOffPrefix.length());
+      } else if (actionError.startsWith(duplicateOffPrefix)) {
+        actionError = Lang.t(duplicateOffPrefix) + actionError.substring(duplicateOffPrefix.length());
+      } else {
+        actionError = Lang.t(actionError);
+      }
+      TextView error = Ui.text(this, Lang.t("Action bar configuration error: ") + actionError
+        + Lang.t(". Open Settings > Action buttons to fix it."), Theme.DANGER, 11, false);
+      error.setPadding(Theme.dp(this, 8), Theme.dp(this, 4), Theme.dp(this, 8), Theme.dp(this, 4));
+      actionsBlock.addView(error);
+    }
+    ArrayList<Button> ordered = new ArrayList<Button>();
+    Set<String> added = new HashSet<String>();
+    List<String> ids = st.actionButtons();
+    for (int i = 0; i < ids.size(); i++) {
+      String id = ids.get(i);
+      if (!AppSettings.knownActionButton(id) || !added.add(id) || !st.actionButtonEnabled(id)) {
+        continue;
+      }
+      Button b = buttons.get(id);
+      if (b != null) {
+        ordered.add(b);
+      }
+    }
+    Button[] btns = ordered.toArray(new Button[ordered.size()]);
     if (Theme.compact(this)) {
+      if (btns.length == 0) {
+        return;
+      }
       HorizontalScrollView hsv = new HorizontalScrollView(this);
       hsv.setHorizontalScrollBarEnabled(false);
       hsv.setFillViewport(false);
@@ -897,7 +1007,7 @@ public final class MainActivity extends Activity {
     labels.clear();
     files.clear();
     hasUp = false;
-    selected.clear();
+    clearSelection();
     if (currentDir == null) {
       currentDir = Environment.getExternalStorageDirectory();
     }
@@ -1019,12 +1129,33 @@ public final class MainActivity extends Activity {
     }
     pathView.setText(dirPath);
     int count = files.size() - (hasUp ? 1 : 0);
+    boolean needsAllFilesAccess = false;
+    if (count == 0 && !listed && !storagePermissionPending && Build.VERSION.SDK_INT >= 30
+        && !hasAllFilesAccess()) {
+      needsAllFilesAccess = Probe.isUsbPath(currentDir, Probe.usbVolumes(this));
+    }
     if (count == 0) {
-      emptyView.setText(listed ? "This folder is empty"
-        : (ZipBrowse.isZipPath(currentDir.getAbsolutePath())
-          ? "Error to get data" : "Error to get permission"));
+      if (needsAllFilesAccess) {
+        emptyView.setText(Lang.t("Tap to grant access to this USB/SD volume"));
+        emptyView.setOnClickListener(new View.OnClickListener() {
+          @Override
+          public void onClick(View v) {
+            requestAllFilesAccess();
+          }
+        });
+        if (!allFilesAccessPromptShown) {
+          allFilesAccessPromptShown = true;
+          requestAllFilesAccess();
+        }
+      } else {
+        emptyView.setOnClickListener(null);
+        emptyView.setText(listed ? "This folder is empty"
+          : (ZipBrowse.isZipPath(currentDir.getAbsolutePath())
+            ? "Error to get data" : "Error to get permission"));
+      }
       emptyView.setVisibility(View.VISIBLE);
     } else {
+      emptyView.setOnClickListener(null);
       emptyView.setVisibility(View.GONE);
     }
     adapter.notifyDataSetChanged();
@@ -1062,9 +1193,10 @@ public final class MainActivity extends Activity {
   private void refreshKeepSel() {
     Set<String> keep = new HashSet<String>(selected);
     refresh();
-    selected.clear();
+    clearSelection();
     selected.addAll(keep);
-    adapter.notifyDataSetChanged();
+    recalculateSelectedBytes();
+    updateVisibleSelection();
     updateHint(true);
   }
   private void updateHint(boolean listed) {
@@ -1072,15 +1204,7 @@ public final class MainActivity extends Activity {
       selMenu.setVisibility(selected.isEmpty() ? View.GONE : View.VISIBLE);
     }
     if (!selected.isEmpty()) {
-      long bytes = 0L;
-      java.util.Iterator<String> it = selected.iterator();
-      while (it.hasNext()) {
-        File sf = new File(it.next());
-        if (sf.isFile()) {
-          bytes += sf.length();
-        }
-      }
-      hintView.setText("Selected: " + selected.size() + "  |  " + FileOps.humanSize(bytes)
+      hintView.setText("Selected: " + selected.size() + "  |  " + FileOps.humanSize(selectedBytes)
         + "  |  tap \u22ee for commands");
       return;
     }
@@ -1162,6 +1286,18 @@ public final class MainActivity extends Activity {
     rebuildActions();
     saveTabs();
   }
+  private void handleTap(int pos) {
+    if (pos < 0 || pos >= files.size()) {
+      return;
+    }
+    if (isUp(pos)) {
+      File parent = files.get(pos);
+      lastTapPath = null;
+      go(parent);
+      return;
+    }
+    handleSingle(pos);
+  }
   private void handleSingle(int pos) {
     if (pos < 0 || pos >= files.size() || isUp(pos)) {
       return;
@@ -1177,31 +1313,82 @@ public final class MainActivity extends Activity {
       go(f);
       return;
     }
-    if (!AppSettings.get().optNoArchiveBrowse && f.isFile() && FileOps.isArchive(f.getName())) {
-      go(ZipBrowse.root(f));
-      return;
-    }
-    if (f.isFile() && MapArch.isMap(f.getName())) {
-      go(MapBrowse.root(f));
-      return;
-    }
     openFile(f);
   }
-  private void toggleSelect(int pos) {
-    File f = files.get(pos);
-    if (isUp(pos)) {
+  private long selectionSize(File file) {
+    return file != null && file.isFile() ? file.length() : 0L;
+  }
+  private void clearSelection() {
+    selected.clear();
+    selectedBytes = 0L;
+  }
+  private void selectOnly(File file) {
+    clearSelection();
+    if (file != null && selected.add(file.getAbsolutePath())) {
+      selectedBytes = selectionSize(file);
+    }
+    updateVisibleSelection();
+    updateHint(true);
+  }
+  private void recalculateSelectedBytes() {
+    selectedBytes = 0L;
+    java.util.Iterator<String> it = selected.iterator();
+    while (it.hasNext()) {
+      selectedBytes += selectionSize(new File(it.next()));
+    }
+  }
+  private void updateVisibleSelection() {
+    if (listView == null) {
       return;
     }
-    String path = f.getAbsolutePath();
-    if (selected.contains(path)) {
-      selected.remove(path);
-    } else {
-      selected.add(path);
+    int first = listView.getFirstVisiblePosition();
+    int count = listView.getChildCount();
+    int i;
+    for (i = 0; i < count; i++) {
+      updateSelectionRow(first + i, listView.getChildAt(i));
     }
-    adapter.notifyDataSetChanged();
+  }
+  private void updateSelectionRow(int pos) {
+    if (listView == null) {
+      return;
+    }
+    int index = pos - listView.getFirstVisiblePosition();
+    if (index >= 0 && index < listView.getChildCount()) {
+      updateSelectionRow(pos, listView.getChildAt(index));
+    }
+  }
+  private void updateSelectionRow(int pos, View row) {
+    if (row == null || pos < 0 || pos >= files.size()) {
+      return;
+    }
+    File file = files.get(pos);
+    boolean chosen = selected.contains(file.getAbsolutePath());
+    boolean directory = isUp(pos) || FileOps.looksLikeDir(file)
+      || ZipBrowse.isDir(file) || MapBrowse.isDir(file);
+    int color = chosen ? Theme.ACCENT : (directory ? Theme.TEXT : Theme.TEXT_DIM);
+    Ui.rowSelection(this, row, color, chosen);
+  }
+  private void toggleSelect(int pos) {
+    if (pos < 0 || pos >= files.size() || isUp(pos)) {
+      return;
+    }
+    File file = files.get(pos);
+    String path = file.getAbsolutePath();
+    if (selected.remove(path)) {
+      selectedBytes -= selectionSize(file);
+      if (selectedBytes < 0L) {
+        recalculateSelectedBytes();
+      }
+    } else if (selected.add(path)) {
+      selectedBytes += selectionSize(file);
+    }
+    updateSelectionRow(pos);
     updateHint(true);
   }
   private void openFile(File f) {
+    if (f == null) {
+      return;
+    }
     OpLog.info(this, "open " + f.getAbsolutePath());
     if (ZipBrowse.isZipPath(f.getAbsolutePath())) {
       if (ZipBrowse.isDir(f)) {
@@ -1209,10 +1396,6 @@ public final class MainActivity extends Activity {
         return;
       }
       openZipEntry(f);
-      return;
-    }
-    if (!AppSettings.get().optNoArchiveBrowse && f.isFile() && FileOps.isArchive(f.getName())) {
-      go(ZipBrowse.root(f));
       return;
     }
     if (MapBrowse.isMapPath(f.getAbsolutePath())) {
@@ -1228,11 +1411,19 @@ public final class MainActivity extends Activity {
       }
       return;
     }
+    AppSettings s = AppSettings.get();
+    if (f.isFile() && s.openAsTextByType(f.getName())) {
+      openTextFile(f, s);
+      return;
+    }
     if (MapArch.isMap(f.getName()) && f.isFile()) {
       go(MapBrowse.root(f));
       return;
     }
-    AppSettings s = AppSettings.get();
+    if (!s.optNoArchiveBrowse && f.isFile() && FileOps.isArchive(f.getName())) {
+      go(ZipBrowse.root(f));
+      return;
+    }
     if (openSpecial(f, false)) {
       return;
     }
@@ -1248,6 +1439,15 @@ public final class MainActivity extends Activity {
     }
     if (!FileOps.isTextFile(f) && !s.openBinary) {
       Ui.toast(this, "Binary file");
+      return;
+    }
+    openEditor(f);
+  }
+  private void openTextFile(File f, AppSettings settings) {
+    long limit = settings.openLimit();
+    if (f.length() > limit) {
+      Ui.toast(this, "File too big (" + FileOps.humanSize(f.length())
+        + ", limit " + FileOps.humanSize(limit) + ")");
       return;
     }
     openEditor(f);
@@ -1327,11 +1527,16 @@ public final class MainActivity extends Activity {
   }
   private boolean openFromRam(String name, String ramKey, File zip, String inner, long maxRam) {
     byte[] ram = ZipBrowse.getRam(ramKey);
-    if (name == null || ramKey == null || ram == null || maxRam <= 0L || ram.length > maxRam
-        || FileOps.isArchive(name) || MapArch.isMap(name)) {
+    if (name == null || ramKey == null || ram == null || maxRam <= 0L || ram.length > maxRam) {
       return false;
     }
     AppSettings s = AppSettings.get();
+    if (s.openAsTextByType(name)) {
+      return startRamActivity(editorIntent(new File(name), zip, inner, ramKey), ramKey);
+    }
+    if (FileOps.isArchive(name) || MapArch.isMap(name)) {
+      return false;
+    }
     if (MdDraw.isMarkdownName(name)) {
       Intent md = new Intent(this, MdActivity.class);
       md.putExtra("path", name);
@@ -2025,6 +2230,8 @@ public final class MainActivity extends Activity {
     if (arch) {
       it.add("Browse archive");
       col.add(Integer.valueOf(Theme.GOOD));
+      it.add(Lang.t("Check archive errors"));
+      col.add(Integer.valueOf(Theme.TEXT));
     }
     it.add("Marks");
     col.add(Integer.valueOf(Theme.GOOD));
@@ -2107,6 +2314,8 @@ public final class MainActivity extends Activity {
       copyArchiveTo(f);
     } else if ("Browse archive".equals(cmd)) {
       go(ZipBrowse.root(f));
+    } else if ("Check archive errors".equals(cmd) || Lang.t("Check archive errors").equals(cmd)) {
+      checkArchive(f);
     } else if ("Marks".equals(cmd)) {
       markItem(f);
     } else if ("Install".equals(cmd)) {
@@ -2130,20 +2339,16 @@ public final class MainActivity extends Activity {
     } else if ("Move".equals(cmd)) {
       moveItems(new File[]{f});
     } else if ("Zip".equals(cmd) || "Pack to ZIP archive".equals(cmd)) {
-      selected.clear();
-      selected.add(f.getAbsolutePath());
+      selectOnly(f);
       zipSelected();
     } else if ("Tar".equals(cmd) || "Pack to TAR archive".equals(cmd)) {
-      selected.clear();
-      selected.add(f.getAbsolutePath());
+      selectOnly(f);
       tarSelected(false);
     } else if ("Tar.gz".equals(cmd) || "Pack to TAR.GZ archive".equals(cmd)) {
-      selected.clear();
-      selected.add(f.getAbsolutePath());
+      selectOnly(f);
       tarSelected(true);
     } else if ("Pack to HashMap archive".equals(cmd)) {
-      selected.clear();
-      selected.add(f.getAbsolutePath());
+      selectOnly(f);
       mapSelected();
     } else if ("Unpack".equals(cmd)) {
       unpackMap(f);
@@ -2159,8 +2364,7 @@ public final class MainActivity extends Activity {
       if (ZipBrowse.isZipPath(f.getAbsolutePath())) {
         archiveDelete(f);
       } else {
-        selected.clear();
-        selected.add(f.getAbsolutePath());
+        selectOnly(f);
         deleteSelected();
       }
     }
@@ -2267,8 +2471,9 @@ public final class MainActivity extends Activity {
       byte[] ram = ZipBrowse.viewBytes(zip, inner);
       if (ram != null) {
         String name = new File(inner).getName();
-        if (openFromRam(name, ZipBrowse.ramKey(zip, inner), zip, inner,
-            AppSettings.get().zipOpenLimit())) {
+        AppSettings settings = AppSettings.get();
+        long maxRam = settings.ramLimitOff ? ram.length : settings.zipOpenLimit();
+        if (openFromRam(name, ZipBrowse.ramKey(zip, inner), zip, inner, maxRam)) {
           return;
         }
       }
@@ -2686,8 +2891,9 @@ public final class MainActivity extends Activity {
     byte[] ram = ZipBrowse.viewBytes(zip, inner);
     if (ram != null) {
       String name = new File(inner).getName();
-      if (openFromRam(name, ZipBrowse.ramKey(zip, inner), zip, inner,
-          AppSettings.get().zipOpenLimit())) {
+      AppSettings settings = AppSettings.get();
+      long maxRam = settings.ramLimitOff ? ram.length : settings.zipOpenLimit();
+      if (openFromRam(name, ZipBrowse.ramKey(zip, inner), zip, inner, maxRam)) {
         return;
       }
     }
@@ -2960,6 +3166,20 @@ public final class MainActivity extends Activity {
       }
     });
   }
+  private void checkArchive(final File archive) {
+    final String[] report = new String[1];
+    Ui.bg(this, Lang.t("Checking archive..."), new Runnable() {
+      @Override
+      public void run() {
+        report[0] = ZipBrowse.checkArchive(archive);
+      }
+    }, new Runnable() {
+      @Override
+      public void run() {
+        Ui.report(MainActivity.this, Lang.t("Archive check"), report[0] == null ? "Check failed" : report[0]);
+      }
+    });
+  }
   private void archiveDelete(final File f) {
     Ui.confirm(this, "Delete from archive:\\n" + ZipBrowse.innerOf(f.getAbsolutePath()), new Runnable() {
       @Override
@@ -3078,7 +3298,7 @@ public final class MainActivity extends Activity {
       Ui.toast(this, "Nothing selected");
       return;
     }
-    File[] srcs = selectedFiles();
+    final File[] srcs = selectedFiles();
     if (srcs.length > 0 && ZipBrowse.isZipPath(srcs[0].getAbsolutePath())) {
       deleteZipSelected(srcs);
       return;
@@ -3087,16 +3307,15 @@ public final class MainActivity extends Activity {
       deleteMapSelected(srcs);
       return;
     }
-    Runnable act = new Runnable() {
-      @Override
-      public void run() {
-        doDelete();
-      }
-    };
     if (AppSettings.get().confirmDelete) {
-      Ui.confirm(this, "Move " + selected.size() + " item(s) to Trash?", act);
+      Ui.deleteConfirm(this, "Delete " + srcs.length + " item(s)?", new Ui.OnDelete() {
+        @Override
+        public void on(boolean permanent) {
+          doDelete(srcs, permanent);
+        }
+      });
     } else {
-      act.run();
+      doDelete(srcs, false);
     }
   }
   private void deleteZipSelected(final File[] srcs) {
@@ -3111,7 +3330,7 @@ public final class MainActivity extends Activity {
             inners[i] = ZipBrowse.innerOf(srcs[i].getAbsolutePath());
           }
           ZipBrowse.deleteEntries(zip, inners);
-          selected.clear();
+          clearSelection();
           Ui.toast(MainActivity.this, "Removed from archive");
           refresh();
         } catch (Exception e) {
@@ -3140,7 +3359,7 @@ public final class MainActivity extends Activity {
             OpLog.err(MainActivity.this, "map del", e);
           }
         }
-        selected.clear();
+        clearSelection();
         Ui.toast(MainActivity.this, "Removed " + ok);
         refresh();
       }
@@ -3151,15 +3370,15 @@ public final class MainActivity extends Activity {
       act.run();
     }
   }
-  private void doDelete() {
+  private void doDelete(final File[] srcs, final boolean permanent) {
     final File trashDir = TrashStore.trashDir(getFilesDir());
-    Ui.bg(this, "Trashing...", new Ui.Work() {
+    Ui.bg(this, permanent ? "Deleting permanently..." : "Trashing...", new Ui.Work() {
       @Override
       public void run(Ui.Progress p) {
-        File[] list = FileOps.pruneNested(selectedFiles());
+        File[] list = FileOps.pruneNested(srcs);
         FileOps.Tally tally = FileOps.tallyAll(list);
         FileOps.beginProg(tally.bytes);
-        p.msg(FileOps.tallyLine("Trashing", tally));
+        p.msg(FileOps.tallyLine(permanent ? "Deleting" : "Trashing", tally));
         int ok = 0;
         int fail = 0;
         for (int i = 0; i < list.length; i++) {
@@ -3167,14 +3386,16 @@ public final class MainActivity extends Activity {
             fail++;
             continue;
           }
-          if (TrashStore.add(trashDir, list[i])) {
+          boolean done = permanent ? FileOps.deleteRec(list[i]) : TrashStore.add(trashDir, list[i]);
+          if (done) {
             ok++;
           } else {
             fail++;
           }
         }
-        OpLog.info(MainActivity.this, "trash " + ok + " fail=" + fail);
-        final String msg = "Trashed: " + ok + (fail > 0 ? "  Failed: " + fail : "");
+        OpLog.info(MainActivity.this, (permanent ? "delete forever " : "trash ") + ok + " fail=" + fail);
+        final String msg = (permanent ? "Deleted permanently: " : "Trashed: ") + ok
+          + (fail > 0 ? "  Failed: " + fail : "");
         runOnUiThread(new Runnable() {
           @Override
           public void run() {
@@ -3464,38 +3685,42 @@ public final class MainActivity extends Activity {
           } else if (w == 1) {
             invertSelection();
           } else {
-            selected.clear();
-            adapter.notifyDataSetChanged();
+            clearSelection();
+            updateVisibleSelection();
             updateHint(true);
           }
         }
       });
   }
   private void selectAll() {
-    selected.clear();
+    clearSelection();
     for (int i = 0; i < files.size(); i++) {
-      if (!isUp(i)) {
-        selected.add(files.get(i).getAbsolutePath());
+      if (!isUp(i) && selected.add(files.get(i).getAbsolutePath())) {
+        selectedBytes += selectionSize(files.get(i));
       }
     }
-    adapter.notifyDataSetChanged();
+    updateVisibleSelection();
     updateHint(true);
     OpLog.info(this, "select all " + selected.size());
   }
   private void invertSelection() {
     HashSet<String> next = new HashSet<String>();
+    long bytes = 0L;
     for (int i = 0; i < files.size(); i++) {
       if (isUp(i)) {
         continue;
       }
-      String p = files.get(i).getAbsolutePath();
-      if (!selected.contains(p)) {
-        next.add(p);
+      File file = files.get(i);
+      String path = file.getAbsolutePath();
+      if (!selected.contains(path)) {
+        next.add(path);
+        bytes += selectionSize(file);
       }
     }
     selected.clear();
     selected.addAll(next);
-    adapter.notifyDataSetChanged();
+    selectedBytes = bytes;
+    updateVisibleSelection();
     updateHint(true);
   }
   private void bookmarkChipMenu(final Bookmarks.Item it) {
@@ -3613,7 +3838,7 @@ public final class MainActivity extends Activity {
         writeTabsNow();
       }
     };
-    tapH.postDelayed(tabsFlush, 2000);
+    tapH.postDelayed(tabsFlush, Math.max(1, AppSettings.get().tabSaveSeconds) * 1000L);
   }
   private void writeTabsNow() {
     if (AppSettings.holdSave || !tabsReady || tabs.size() == 0) {
@@ -3642,6 +3867,12 @@ public final class MainActivity extends Activity {
     if (pendingExternalRamKey != null) {
       ZipBrowse.unpinRam(pendingExternalRamKey);
       pendingExternalRamKey = null;
+    }
+    if (waitingForAllFilesSettings) {
+      waitingForAllFilesSettings = false;
+      if (hasAllFilesAccess()) {
+        refresh();
+      }
     }
   }
   @Override
@@ -3677,8 +3908,8 @@ public final class MainActivity extends Activity {
   @Override
   public void onBackPressed() {
     if (!selected.isEmpty()) {
-      selected.clear();
-      adapter.notifyDataSetChanged();
+      clearSelection();
+      updateVisibleSelection();
       updateHint(true);
       return;
     }

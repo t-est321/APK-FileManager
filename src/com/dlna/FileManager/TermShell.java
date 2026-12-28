@@ -172,7 +172,7 @@ final class TermShell {
         return "cd [DIR]\nChange directory. Use .. for parent, ~ for shared storage, / for root.";
       }
       if ("rm".equals(t)) {
-        return "rm [-r] FILE...\nDelete files. -r deletes directories recursively. Permanent, not trash.";
+        return "rm [-r] [-n] FILE...\nMove to Trash by default. -n permanently deletes; -r includes directories recursively.";
       }
       if ("cpu".equals(t)) {
         return "cpu\nList /sys/devices/system/cpu (cores, cpufreq, online, present).";
@@ -194,7 +194,7 @@ final class TermShell {
       + "  touch FILE          create or bump mtime\n"
       + "  mkdir DIR           create directory (parents too)\n"
       + "  rmdir DIR           remove empty directory\n"
-      + "  rm [-r] FILE...     delete; -r recursive (not trash)\n"
+      + "  rm [-r] [-n] FILE...  move to Trash; -n permanently deletes; -r recursive\n"
       + "  cp SRC DST          copy file or folder\n"
       + "  mv SRC DST          move/rename\n"
       + "System\n"
@@ -352,34 +352,57 @@ final class TermShell {
   }
   private String rm(ArrayList<String> args) {
     boolean rec = false;
+    boolean noTrash = false;
     ArrayList<String> paths = new ArrayList<String>();
     for (int i = 1; i < args.size(); i++) {
-      if ("-r".equals(args.get(i)) || "-rf".equals(args.get(i))) {
-        rec = true;
-      } else {
-        paths.add(args.get(i));
+      String arg = args.get(i);
+      if (arg.length() > 1 && arg.charAt(0) == '-') {
+        boolean option = true;
+        for (int j = 1; j < arg.length(); j++) {
+          char flag = arg.charAt(j);
+          if (flag == 'r') {
+            rec = true;
+          } else if (flag == 'n') {
+            noTrash = true;
+          } else if (flag != 'f') {
+            option = false;
+          }
+        }
+        if (option) {
+          continue;
+        }
       }
+      paths.add(arg);
     }
     if (paths.size() == 0) {
-      return "usage: rm [-r] FILE";
+      return "usage: rm [-r] [-n] FILE...";
+    }
+    File trash = TrashStore.trashDir(ctx.getFilesDir());
+    if (!noTrash) {
+      trash.mkdirs();
     }
     int n = 0;
     for (int i = 0; i < paths.size(); i++) {
       File f = resolve(paths.get(i));
-      if (f == null) {
+      if (f == null || !f.exists()) {
         continue;
       }
       if (FileOps.isProtected(f)) {
         OpLog.info(ctx, "rm protected " + f.getAbsolutePath());
         continue;
       }
-      boolean ok = rec ? FileOps.deleteRec(f) : f.delete();
+      boolean ok;
+      if (noTrash) {
+        ok = f.isDirectory() && !rec ? f.delete() : FileOps.deleteRec(f);
+      } else {
+        ok = TrashStore.add(trash, f);
+      }
       if (ok) {
         n++;
       }
-      OpLog.info(ctx, "rm " + f.getAbsolutePath() + " ok=" + ok);
+      OpLog.info(ctx, "rm " + (noTrash ? "permanent " : "trash ") + f.getAbsolutePath() + " ok=" + ok);
     }
-    return "removed " + n;
+    return (noTrash ? "permanently removed " : "moved to Trash ") + n;
   }
   private String cp(ArrayList<String> args) throws Exception {
     if (args.size() < 3) {

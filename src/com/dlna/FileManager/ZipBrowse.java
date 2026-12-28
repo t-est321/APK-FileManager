@@ -1,7 +1,10 @@
 package com.dlna.FileManager;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.OutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
@@ -11,8 +14,11 @@ import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.zip.CRC32;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
+import java.util.zip.ZipInputStream;
+import java.util.zip.ZipOutputStream;
 final class ZipBrowse {
   static final String SEP = "!/";
   static final class Node {
@@ -51,7 +57,6 @@ final class ZipBrowse {
   private static final HashMap<String, Long> RAM_KEEP_UNTIL = new HashMap<String, Long>();
   private static final int META_MAX = 128;
   private static final int RAM_MAX = 6;
-  private static final long RAM_MAX_BYTES = AppSettings.RAM_SIZE_MAX;
   private static final long RAM_HOLD_MILLIS = 1800000L;
   private static long ramBytes;
   private ZipBrowse() {}
@@ -113,9 +118,16 @@ final class ZipBrowse {
       }
     }
   }
+  private static long ramMaxBytes() {
+    try {
+      return AppSettings.get().ramCacheLimit();
+    } catch (Exception e) {
+      return AppSettings.RAM_SIZE_MAX;
+    }
+  }
   static synchronized RamUsage ramUsage() {
     pruneExpiredRamLocked(System.currentTimeMillis());
-    return new RamUsage(RAM.size(), ramBytes, RAM_MAX_BYTES);
+    return new RamUsage(RAM.size(), ramBytes, ramMaxBytes());
   }
   static synchronized RamClearResult clearRamCache() {
     int removedEntries = 0;
@@ -205,7 +217,7 @@ final class ZipBrowse {
     pruneExpiredRamLocked(System.currentTimeMillis());
   }
   static synchronized String holdRam(String name, byte[] b, long max) {
-    if (name == null || b == null || max <= 0L || b.length > max || b.length > RAM_MAX_BYTES) {
+    if (name == null || b == null || max <= 0L || b.length > max || b.length > ramMaxBytes()) {
       return null;
     }
     String key = "hold\n" + System.nanoTime() + "\n" + name.replace('/', '_');
@@ -216,7 +228,8 @@ final class ZipBrowse {
     return key;
   }
   static synchronized boolean putRam(String key, byte[] b) {
-    if (key == null || key.length() == 0 || b == null || b.length > RAM_MAX_BYTES) {
+    long maxBytes = ramMaxBytes();
+    if (key == null || key.length() == 0 || b == null || b.length > maxBytes) {
       return false;
     }
     long now = System.currentTimeMillis();
@@ -226,7 +239,7 @@ final class ZipBrowse {
     int neededCount = RAM.size() + (old == null ? 1 : 0);
     ArrayList<String> drop = new ArrayList<String>();
     ArrayList<String> keys = new ArrayList<String>(RAM.keySet());
-    for (int i = 0; i < keys.size() && (neededCount > RAM_MAX || neededBytes > RAM_MAX_BYTES); i++) {
+    for (int i = 0; i < keys.size() && (neededCount > RAM_MAX || neededBytes > maxBytes); i++) {
       String candidate = keys.get(i);
       if (candidate.equals(key) || ramProtected(candidate, now)) {
         continue;
@@ -239,7 +252,7 @@ final class ZipBrowse {
       neededCount--;
       neededBytes -= value.length;
     }
-    if (neededCount > RAM_MAX || neededBytes > RAM_MAX_BYTES) {
+    if (neededCount > RAM_MAX || neededBytes > maxBytes) {
       return false;
     }
     for (int i = 0; i < drop.size(); i++) {
@@ -313,8 +326,11 @@ final class ZipBrowse {
       ByteArrayOutputStream bo = new ByteArrayOutputStream();
       byte[] buf = new byte[8192];
       int n;
-      int total = 0;
-      while ((n = in.read(buf)) > 0) {
+      long total = 0L;
+      while ((n = in.read(buf)) != -1) {
+        if (n == 0) {
+          continue;
+        }
         total += n;
         if (total > max) {
           return null;
@@ -322,6 +338,8 @@ final class ZipBrowse {
         bo.write(buf, 0, n);
       }
       return bo.toByteArray();
+    } catch (OutOfMemoryError e) {
+      return null;
     } catch (Exception e) {
       return null;
     } finally {
@@ -570,190 +588,624 @@ final class ZipBrowse {
     }
     return count;
   }
+  static String checkArchive(File archive) {
+    StringBuilder report = new StringBuilder();
+    report.append("File: ").append(archive == null ? "(null)" : archive.getAbsolutePath()).append('\n');
+    if (archive == null || !archive.isFile() || !archive.canRead()) {
+      report.append("Result: ERROR - archive is missing or unreadable");
+      return report.toString();
+    }
+    report.append("Size: ").append(FileOps.sizeWithBytes(archive.length())).append('\n');
+    if (TarOps.tarName(archive.getName())) {
+      try {
+        TarCheckResult result = checkTarArchive(archive);
+        boolean gz = TarOps.gzipName(archive.getName());
+        report.append("Format: TAR").append(gz ? "+GZIP" : "").append('\n');
+        report.append("Entries checked: ").append(result.entries).append('\n');
+        report.append("Expanded bytes read: ").append(result.bytes).append('\n');
+        if (gz) {
+          report.append("GZIP stream and CRC: PASS\n");
+        }
+        report.append("Result: PASS - TAR checksums and record lengths match");
+      } catch (OutOfMemoryError e) {
+        report.append("Result: ERROR - insufficient free RAM during archive check");
+      } catch (Exception e) {
+        report.append("Result: ERROR - ").append(shortError(e));
+      }
+      return report.toString();
+    }
+    ZipFile zf = null;
+    int entries = 0;
+    int errors = 0;
+    long expanded = 0L;
+    try {
+      zf = new ZipFile(archive);
+      Enumeration<? extends ZipEntry> en = zf.entries();
+      byte[] buf = new byte[8192];
+      while (en.hasMoreElements()) {
+        ZipEntry entry = en.nextElement();
+        entries++;
+        if (entry.isDirectory()) {
+          continue;
+        }
+        InputStream in = null;
+        CRC32 crc = new CRC32();
+        long actual = 0L;
+        try {
+          in = zf.getInputStream(entry);
+          int n;
+          while ((n = in.read(buf)) != -1) {
+            if (n > 0) {
+              crc.update(buf, 0, n);
+              actual += n;
+            }
+          }
+          if (entry.getSize() >= 0L && actual != entry.getSize()) {
+            errors++;
+            appendArchiveProblem(report, errors, entry.getName() + ": size mismatch ("
+              + actual + " / " + entry.getSize() + ")");
+          }
+          if (entry.getCrc() >= 0L && crc.getValue() != entry.getCrc()) {
+            errors++;
+            appendArchiveProblem(report, errors, entry.getName() + ": CRC mismatch");
+          }
+          expanded += actual;
+        } catch (Exception e) {
+          errors++;
+          appendArchiveProblem(report, errors, entry.getName() + ": " + shortError(e));
+        } finally {
+          closeQuiet(in);
+        }
+      }
+      report.append("Format: ZIP-compatible\n");
+      report.append("Entries checked: ").append(entries).append('\n');
+      report.append("Expanded bytes read: ").append(expanded).append('\n');
+      report.append("Result: ").append(errors == 0 ? "PASS" : "ERRORS: " + errors);
+      if (errors == 0) {
+        report.append(" - entry data and CRC values match");
+      }
+    } catch (OutOfMemoryError e) {
+      report.append("Result: ERROR - insufficient free RAM during archive check");
+    } catch (Exception e) {
+      report.append("Result: ERROR - ").append(shortError(e));
+    } finally {
+      if (zf != null) {
+        try {
+          zf.close();
+        } catch (Exception ignored) {}
+      }
+    }
+    return report.toString();
+  }
+  private static final class TarCheckResult {
+    final int entries;
+    final long bytes;
+    TarCheckResult(int entries, long bytes) {
+      this.entries = entries;
+      this.bytes = bytes;
+    }
+  }
+  private static TarCheckResult checkTarArchive(File archive) throws IOException {
+    InputStream raw = new FileInputStream(archive);
+    InputStream in = null;
+    try {
+      in = TarOps.gzipName(archive.getName())
+        ? (InputStream) new java.util.zip.GZIPInputStream(raw)
+        : (InputStream) raw;
+      raw = null;
+      byte[] header = new byte[512];
+      byte[] buf = new byte[8192];
+      int entries = 0;
+      long bytes = 0L;
+      int zeroBlocks = 0;
+      while (true) {
+        int got = readTarBlock(in, header);
+        if (got == 0) {
+          throw new IOException("TAR is missing its end records");
+        }
+        if (zeroTarBlock(header)) {
+          zeroBlocks++;
+          if (zeroBlocks >= 2) {
+            break;
+          }
+          continue;
+        }
+        if (zeroBlocks > 0) {
+          throw new IOException("Unexpected data after a TAR end block");
+        }
+        checkTarChecksum(header);
+        long size = tarNumber(header, 124, 12);
+        if (size < 0L || size > Long.MAX_VALUE - 511L) {
+          throw new IOException("Invalid TAR entry size");
+        }
+        long padded = (size + 511L) & ~511L;
+        skipTarBytes(in, padded, buf);
+        if (entries < Integer.MAX_VALUE) {
+          entries++;
+        }
+        if (Long.MAX_VALUE - bytes < size) {
+          bytes = Long.MAX_VALUE;
+        } else {
+          bytes += size;
+        }
+      }
+      drainTarTail(in, buf);
+      return new TarCheckResult(entries, bytes);
+    } finally {
+      closeQuiet(in);
+      if (in == null) {
+        closeQuiet(raw);
+      }
+    }
+  }
+  private static int readTarBlock(InputStream in, byte[] block) throws IOException {
+    int off = 0;
+    while (off < block.length) {
+      int n = in.read(block, off, block.length - off);
+      if (n < 0) {
+        if (off == 0) {
+          return 0;
+        }
+        throw new IOException("Truncated TAR header");
+      }
+      if (n > 0) {
+        off += n;
+      }
+    }
+    return 1;
+  }
+  private static boolean zeroTarBlock(byte[] block) {
+    for (int i = 0; i < block.length; i++) {
+      if (block[i] != 0) {
+        return false;
+      }
+    }
+    return true;
+  }
+  private static void checkTarChecksum(byte[] header) throws IOException {
+    long stored = tarNumber(header, 148, 8);
+    long unsigned = 0L;
+    long signed = 0L;
+    for (int i = 0; i < header.length; i++) {
+      int value = (i >= 148 && i < 156) ? 32 : header[i] & 255;
+      unsigned += value;
+      signed += (i >= 148 && i < 156) ? 32 : header[i];
+    }
+    if (stored != unsigned && stored != signed) {
+      throw new IOException("TAR header checksum mismatch");
+    }
+  }
+  private static long tarNumber(byte[] data, int off, int len) throws IOException {
+    if (len <= 0 || off < 0 || off + len > data.length) {
+      throw new IOException("Invalid TAR number field");
+    }
+    int first = data[off] & 255;
+    if ((first & 128) != 0) {
+      if ((first & 64) != 0) {
+        throw new IOException("Negative TAR number");
+      }
+      long value = first & 63;
+      for (int i = 1; i < len; i++) {
+        int next = data[off + i] & 255;
+        if (value > (Long.MAX_VALUE - next) / 256L) {
+          throw new IOException("TAR number is too large");
+        }
+        value = value * 256L + next;
+      }
+      return value;
+    }
+    long value = 0L;
+    boolean seen = false;
+    for (int i = 0; i < len; i++) {
+      int ch = data[off + i] & 255;
+      if (ch == 0 || ch == 32) {
+        if (seen) {
+          break;
+        }
+        continue;
+      }
+      if (ch < '0' || ch > '7') {
+        throw new IOException("Invalid TAR octal number");
+      }
+      int digit = ch - '0';
+      if (value > (Long.MAX_VALUE - digit) / 8L) {
+        throw new IOException("TAR number is too large");
+      }
+      value = value * 8L + digit;
+      seen = true;
+    }
+    return value;
+  }
+  private static void skipTarBytes(InputStream in, long count, byte[] buf) throws IOException {
+    long left = count;
+    while (left > 0L) {
+      int n = in.read(buf, 0, (int) Math.min(buf.length, left));
+      if (n < 0) {
+        throw new IOException("Truncated TAR entry data");
+      }
+      if (n > 0) {
+        left -= n;
+      }
+    }
+  }
+  private static void drainTarTail(InputStream in, byte[] buf) throws IOException {
+    int n;
+    while ((n = in.read(buf)) != -1) {
+      for (int i = 0; i < n; i++) {
+        if (buf[i] != 0) {
+          throw new IOException("Unexpected non-zero data after TAR end records");
+        }
+      }
+    }
+  }
+  private static void appendArchiveProblem(StringBuilder report, int number, String problem) {
+    if (number <= 100) {
+      report.append("ERROR ").append(number).append(": ").append(problem).append('\n');
+    } else if (number == 101) {
+      report.append("Further errors omitted\n");
+    }
+  }
+  private static String shortError(Exception e) {
+    String text = e.getMessage();
+    if (text == null || text.length() == 0) {
+      text = e.getClass().getSimpleName();
+    }
+    return text.length() > 300 ? text.substring(0, 300) : text;
+  }
+  interface ArchiveOutputFactory {
+    FileOutputStream open(File file) throws IOException;
+  }
+  private static final ArchiveOutputFactory FILE_ARCHIVE_OUTPUT = new ArchiveOutputFactory() {
+    @Override
+    public FileOutputStream open(File file) throws IOException {
+      return new FileOutputStream(file, false);
+    }
+  };
+  private static final class BoundedBuffer extends OutputStream {
+    final ByteArrayOutputStream bytes;
+    final long max;
+    BoundedBuffer(long max) {
+      this.max = max;
+      this.bytes = new ByteArrayOutputStream((int) Math.min(8192L, max));
+    }
+    @Override
+    public void write(int value) throws IOException {
+      check(1);
+      bytes.write(value);
+    }
+    @Override
+    public void write(byte[] data, int off, int len) throws IOException {
+      check(len);
+      bytes.write(data, off, len);
+    }
+    private void check(int len) throws IOException {
+      if (len < 0 || (long) bytes.size() + (long) len > max) {
+        throw new IOException("ZIP edit refused: result exceeds the safe RAM buffer");
+      }
+    }
+    byte[] copy() {
+      return bytes.toByteArray();
+    }
+  }
   static int deleteEntries(File zip, String[] inners) throws IOException {
+    return deleteEntries(zip, inners, FILE_ARCHIVE_OUTPUT);
+  }
+  static int deleteEntries(File zip, String[] inners, ArchiveOutputFactory outputFactory) throws IOException {
     if (TarOps.tarName(zip.getName())) {
       return TarOps.deleteEntries(zip, inners);
     }
-    File tmp = new File(zip.getAbsolutePath() + ".tmp");
-    java.util.zip.ZipInputStream in = new java.util.zip.ZipInputStream(new java.io.FileInputStream(zip));
-    java.util.zip.ZipOutputStream out = new java.util.zip.ZipOutputStream(new FileOutputStream(tmp));
-    int kept = 0;
-    try {
-      ZipEntry e;
-      byte[] buf = new byte[8192];
-      while ((e = in.getNextEntry()) != null) {
-        String name = norm(e.getName());
-        if (dropped(name, inners)) {
-          in.closeEntry();
-          continue;
-        }
-        out.putNextEntry(new ZipEntry(e.getName()));
-        int n;
-        while ((n = in.read(buf)) > 0) {
-          out.write(buf, 0, n);
-        }
-        out.closeEntry();
-        in.closeEntry();
-        kept++;
-      }
-    } finally {
-      try {
-        in.close();
-      } catch (Exception ignored) {}
-      out.close();
-    }
-    replace(zip, tmp);
-    return kept;
+    return rewriteZip(zip, inners, null, null, null, null, null, null, outputFactory);
   }
   static int renameEntry(File zip, String from, String to) throws IOException {
     if (TarOps.tarName(zip.getName())) {
       return TarOps.renameEntry(zip, from, to);
     }
-    File tmp = new File(zip.getAbsolutePath() + ".tmp");
-    java.util.zip.ZipInputStream in = new java.util.zip.ZipInputStream(new java.io.FileInputStream(zip));
-    java.util.zip.ZipOutputStream out = new java.util.zip.ZipOutputStream(new FileOutputStream(tmp));
-    int kept = 0;
-    try {
-      ZipEntry e;
-      byte[] buf = new byte[8192];
-      while ((e = in.getNextEntry()) != null) {
-        String name = norm(e.getName());
-        String nn = name;
-        if (name.equals(from) || name.startsWith(from + "/")) {
-          nn = to + name.substring(from.length());
-        }
-        out.putNextEntry(new ZipEntry(e.isDirectory() || name.endsWith("/") ? (nn.endsWith("/") ? nn : nn + "/") : nn));
-        int n;
-        while ((n = in.read(buf)) > 0) {
-          out.write(buf, 0, n);
-        }
-        out.closeEntry();
-        in.closeEntry();
-        kept++;
-      }
-    } finally {
-      try {
-        in.close();
-      } catch (Exception ignored) {}
-      out.close();
+    String source = norm(from);
+    String target = norm(to);
+    if (source.length() == 0 || target.length() == 0) {
+      throw new IOException("Invalid ZIP entry name");
     }
-    replace(zip, tmp);
-    return kept;
+    return rewriteZip(zip, null, source, target, null, null, null, null, FILE_ARCHIVE_OUTPUT);
   }
   static int replaceEntry(File zip, String inner, File src) throws IOException {
     if (src == null || !src.isFile()) {
-      throw new IOException("replace");
+      throw new IOException("Replacement source is missing");
     }
     if (TarOps.tarName(zip.getName())) {
       return TarOps.replaceEntry(zip, inner, src);
     }
     String want = norm(inner);
     if (want.length() == 0) {
-      throw new IOException("replace");
+      throw new IOException("Invalid ZIP entry name");
     }
-    File tmp = new File(zip.getAbsolutePath() + ".tmp");
-    ZipFile zf = new ZipFile(zip);
-    java.util.zip.ZipOutputStream out = new java.util.zip.ZipOutputStream(new FileOutputStream(tmp));
-    int kept = 0;
-    boolean found = false;
-    try {
-      byte[] buf = new byte[8192];
-      Enumeration<? extends ZipEntry> en = zf.entries();
-      while (en.hasMoreElements()) {
-        ZipEntry e = en.nextElement();
-        String name = norm(e.getName());
-        if (name.equals(want) && !e.isDirectory()) {
-          found = true;
-          kept += putFile(out, src, e.getName());
-          continue;
-        }
-        out.putNextEntry(new ZipEntry(e.getName()));
-        if (!e.isDirectory()) {
-          InputStream in = zf.getInputStream(e);
-          try {
-            int n;
-            while ((n = in.read(buf)) > 0) {
-              out.write(buf, 0, n);
-            }
-          } finally {
-            in.close();
-          }
-        }
-        out.closeEntry();
-        kept++;
-      }
-      if (!found) {
-        kept += putFile(out, src, want);
-      }
-    } finally {
-      try {
-        zf.close();
-      } catch (Exception ignored) {}
-      out.close();
-    }
-    replace(zip, tmp);
-    return kept;
+    return rewriteZip(zip, null, null, null, null, null, want, src, FILE_ARCHIVE_OUTPUT);
   }
   static int addFiles(File zip, File[] srcs, String prefix) throws IOException {
     if (TarOps.tarName(zip.getName())) {
       return TarOps.addFiles(zip, srcs, prefix);
     }
-    File tmp = new File(zip.getAbsolutePath() + ".tmp");
-    java.util.zip.ZipInputStream in = new java.util.zip.ZipInputStream(new java.io.FileInputStream(zip));
-    java.util.zip.ZipOutputStream out = new java.util.zip.ZipOutputStream(new FileOutputStream(tmp));
+    return rewriteZip(zip, null, null, null, srcs, prefix, null, null, FILE_ARCHIVE_OUTPUT);
+  }
+  private static int rewriteZip(File zip, String[] drop, String from, String to,
+      File[] add, String prefix, String replaceInner, File replaceSrc,
+      ArchiveOutputFactory outputFactory) throws IOException {
+    long outputLimit = zipEditBufferLimit(zip);
+    byte[] original = readArchive(zip);
+    BoundedBuffer buffer = new BoundedBuffer(outputLimit);
+    ZipInputStream in = null;
+    ZipOutputStream out = null;
     int kept = 0;
+    boolean replaced = false;
+    byte[] buf = new byte[8192];
     try {
-      ZipEntry e;
-      byte[] buf = new byte[8192];
-      while ((e = in.getNextEntry()) != null) {
-        out.putNextEntry(new ZipEntry(e.getName()));
-        int n;
-        while ((n = in.read(buf)) > 0) {
-          out.write(buf, 0, n);
+      in = new ZipInputStream(new ByteArrayInputStream(original));
+      out = new ZipOutputStream(buffer);
+      ZipEntry entry;
+      while ((entry = in.getNextEntry()) != null) {
+        String name = norm(entry.getName());
+        if (name.length() == 0 || dropped(name, drop)) {
+          drainEntry(in, buf);
+          continue;
+        }
+        if (replaceSrc != null && !entry.isDirectory() && name.equals(replaceInner)) {
+          drainEntry(in, buf);
+          kept += putFile(out, replaceSrc, entry.getName());
+          replaced = true;
+          continue;
+        }
+        String outName = name;
+        if (from != null && to != null && (name.equals(from) || name.startsWith(from + "/"))) {
+          outName = to + name.substring(from.length());
+        }
+        if ((entry.isDirectory() || entry.getName().endsWith("/")) && !outName.endsWith("/")) {
+          outName += "/";
+        }
+        ZipEntry next = new ZipEntry(outName);
+        if (entry.getTime() >= 0L) {
+          next.setTime(entry.getTime());
+        }
+        out.putNextEntry(next);
+        if (entry.isDirectory() || entry.getName().endsWith("/")) {
+          drainEntry(in, buf);
+        } else {
+          int n;
+          while ((n = in.read(buf)) != -1) {
+            if (n > 0) {
+              out.write(buf, 0, n);
+            }
+          }
+          in.closeEntry();
         }
         out.closeEntry();
-        in.closeEntry();
         kept++;
       }
-      String pre = prefix == null ? "" : prefix;
-      if (pre.length() > 0 && !pre.endsWith("/")) {
-        pre = pre + "/";
+      if (replaceSrc != null && !replaced) {
+        kept += putFile(out, replaceSrc, replaceInner);
       }
-      for (int i = 0; i < srcs.length; i++) {
-        if (srcs[i] != null && srcs[i].exists()) {
-          kept += putFile(out, srcs[i], pre + srcs[i].getName());
+      String pre = prefix == null ? "" : norm(prefix);
+      if (pre.length() > 0 && !pre.endsWith("/")) {
+        pre += "/";
+      }
+      if (add != null) {
+        for (int i = 0; i < add.length; i++) {
+          if (add[i] != null && add[i].exists()) {
+            kept += putFile(out, add[i], pre + add[i].getName());
+          }
         }
       }
-    } finally {
-      try {
-        in.close();
-      } catch (Exception ignored) {}
       out.close();
+      out = null;
+    } catch (OutOfMemoryError e) {
+      throw new IOException("ZIP edit refused: insufficient free RAM", e);
+    } finally {
+      closeQuiet(in);
+      closeQuiet(out);
     }
-    replace(zip, tmp);
+    byte[] updated;
+    try {
+      updated = buffer.copy();
+    } catch (OutOfMemoryError e) {
+      throw new IOException("ZIP edit refused: insufficient free RAM for validation", e);
+    }
+    validateZipBytes(updated);
+    replaceZipContents(zip, original, updated, outputFactory);
     return kept;
   }
-  private static int putFile(java.util.zip.ZipOutputStream out, File f, String name) throws IOException {
+  private static long zipEditBufferLimit(File zip) throws IOException {
+    if (zip == null || !zip.isFile() || !zip.canRead() || !zip.canWrite()) {
+      throw new IOException("ZIP edit refused: archive is missing or not writable");
+    }
+    long sourceSize = zip.length();
+    if (sourceSize <= 0L || sourceSize > 2147483639L) {
+      throw new IOException("ZIP edit refused: archive is too large for a RAM buffer");
+    }
+    ZipFile check = null;
+    try {
+      check = new ZipFile(zip);
+      check.size();
+    } catch (OutOfMemoryError e) {
+      throw new IOException("ZIP edit refused: insufficient free RAM to inspect archive", e);
+    } finally {
+      closeQuiet(check);
+    }
+    long available = AppSettings.availableHeapBytes();
+    long reserve = 8388608L;
+    if (available <= sourceSize || available - sourceSize <= reserve + 4096L) {
+      throw new IOException("ZIP edit refused: insufficient free RAM for a safe archive buffer");
+    }
+    long limit = (available - sourceSize - reserve) / 3L;
+    if (limit < 4096L) {
+      throw new IOException("ZIP edit refused: insufficient free RAM for a safe archive buffer");
+    }
+    return Math.min(limit, 2147483639L);
+  }
+  private static byte[] readArchive(File zip) throws IOException {
+    long length = zip.length();
+    if (length <= 0L || length > 2147483639L) {
+      throw new IOException("ZIP edit refused: archive is too large for a RAM buffer");
+    }
+    byte[] data;
+    try {
+      data = new byte[(int) length];
+    } catch (OutOfMemoryError e) {
+      throw new IOException("ZIP edit refused: insufficient free RAM to read archive", e);
+    }
+    FileInputStream in = new FileInputStream(zip);
+    try {
+      int off = 0;
+      while (off < data.length) {
+        int n = in.read(data, off, data.length - off);
+        if (n < 0) {
+          throw new IOException("Archive changed while it was being read");
+        }
+        if (n > 0) {
+          off += n;
+        }
+      }
+      if (in.read() != -1) {
+        throw new IOException("Archive changed while it was being read");
+      }
+    } finally {
+      in.close();
+    }
+    return data;
+  }
+  private static void drainEntry(ZipInputStream in, byte[] buf) throws IOException {
+    int n;
+    while ((n = in.read(buf)) != -1) {
+      if (n == 0) {
+        continue;
+      }
+    }
+    in.closeEntry();
+  }
+  private static void validateZipBytes(byte[] data) throws IOException {
+    if (data == null || !hasZipEndRecord(data)) {
+      throw new IOException("ZIP validation failed: missing end record");
+    }
+    ZipInputStream in = new ZipInputStream(new ByteArrayInputStream(data));
+    try {
+      ZipEntry entry;
+      byte[] buf = new byte[8192];
+      while ((entry = in.getNextEntry()) != null) {
+        CRC32 crc = new CRC32();
+        long size = 0L;
+        int n;
+        while ((n = in.read(buf)) != -1) {
+          if (n > 0) {
+            crc.update(buf, 0, n);
+            size += n;
+          }
+        }
+        in.closeEntry();
+        if (entry.getSize() >= 0L && size != entry.getSize()) {
+          throw new IOException("ZIP validation failed: size mismatch in " + entry.getName());
+        }
+        if (entry.getCrc() >= 0L && crc.getValue() != entry.getCrc()) {
+          throw new IOException("ZIP validation failed: CRC mismatch in " + entry.getName());
+        }
+      }
+    } catch (OutOfMemoryError e) {
+      throw new IOException("ZIP validation refused: insufficient free RAM", e);
+    } finally {
+      closeQuiet(in);
+    }
+  }
+  private static boolean hasZipEndRecord(byte[] data) {
+    if (data == null || data.length < 22) {
+      return false;
+    }
+    int start = Math.max(0, data.length - 22 - 65535);
+    int i;
+    for (i = data.length - 22; i >= start; i--) {
+      if ((data[i] & 255) == 0x50 && (data[i + 1] & 255) == 0x4B
+          && (data[i + 2] & 255) == 0x05 && (data[i + 3] & 255) == 0x06) {
+        int comment = (data[i + 20] & 255) | ((data[i + 21] & 255) << 8);
+        if (i + 22 + comment == data.length) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+  private static void replaceZipContents(File zip, byte[] original, byte[] updated,
+      ArchiveOutputFactory outputFactory) throws IOException {
+    if (outputFactory == null) {
+      throw new IOException("ZIP write refused: output factory is missing");
+    }
+    FileOutputStream out = null;
+    boolean touched = false;
+    IOException failure = null;
+    try {
+      out = outputFactory.open(zip);
+      touched = true;
+      out.write(updated);
+      out.flush();
+      out.getFD().sync();
+      out.close();
+      out = null;
+    } catch (IOException e) {
+      failure = e;
+    } finally {
+      closeQuiet(out);
+    }
+    if (failure != null) {
+      if (touched) {
+        try {
+          restoreArchive(zip, original, outputFactory);
+        } catch (IOException restore) {
+          throw new IOException("ZIP write failed and original archive could not be restored", restore);
+        }
+      }
+      throw new IOException("ZIP write failed; the original archive was restored", failure);
+    }
+  }
+  private static void restoreArchive(File zip, byte[] original, ArchiveOutputFactory outputFactory)
+      throws IOException {
+    FileOutputStream out = outputFactory.open(zip);
+    try {
+      out.write(original);
+      out.flush();
+      out.getFD().sync();
+    } finally {
+      out.close();
+    }
+  }
+  private static void closeQuiet(java.io.Closeable closeable) {
+    if (closeable == null) {
+      return;
+    }
+    try {
+      closeable.close();
+    } catch (Exception ignored) {}
+  }
+  private static int putFile(ZipOutputStream out, File f, String name) throws IOException {
     if (f.isDirectory()) {
       String n = name.endsWith("/") ? name : name + "/";
       out.putNextEntry(new ZipEntry(n));
       out.closeEntry();
-      int c = 1;
+      int count = 1;
       File[] kids = f.listFiles();
-      if (kids != null) {
-        for (int i = 0; i < kids.length; i++) {
-          c += putFile(out, kids[i], n + kids[i].getName());
-        }
+      if (kids == null) {
+        throw new IOException("Cannot list source folder: " + f.getAbsolutePath());
       }
-      return c;
+      for (int i = 0; i < kids.length; i++) {
+        count += putFile(out, kids[i], n + kids[i].getName());
+      }
+      return count;
+    }
+    if (!f.isFile()) {
+      return 0;
     }
     out.putNextEntry(new ZipEntry(name));
-    java.io.FileInputStream in = new java.io.FileInputStream(f);
+    FileInputStream in = new FileInputStream(f);
     try {
       byte[] buf = new byte[8192];
       int n;
-      while ((n = in.read(buf)) > 0) {
-        out.write(buf, 0, n);
+      while ((n = in.read(buf)) != -1) {
+        if (n > 0) {
+          out.write(buf, 0, n);
+        }
       }
     } finally {
       in.close();
@@ -761,23 +1213,13 @@ final class ZipBrowse {
     out.closeEntry();
     return 1;
   }
-  private static void replace(File zip, File tmp) throws IOException {
-    if (!zip.delete() && zip.exists()) {
-      tmp.delete();
-      throw new IOException("replace");
-    }
-    if (!tmp.renameTo(zip)) {
-      FileOps.copyRec(tmp, zip);
-      tmp.delete();
-    }
-  }
   private static boolean dropped(String name, String[] drop) {
     if (drop == null) {
       return false;
     }
     for (int i = 0; i < drop.length; i++) {
-      String w = drop[i];
-      if (w == null || w.length() == 0) {
+      String w = norm(drop[i]);
+      if (w.length() == 0) {
         continue;
       }
       if (name.equals(w) || name.startsWith(w + "/")) {

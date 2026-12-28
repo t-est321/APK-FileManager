@@ -41,6 +41,15 @@ final class AppSettings {
   static final String[] FOLDER_SCAN_DEPTH_NAMES = {"1", "2", "3", "4", "6", "8"};
   static final String[] THEME_STYLE_NAMES = {"Classic", "Modern"};
   static final int[] TAB_SIZES = {2, 4, 8};
+  static final int[] TAB_SAVE_SECONDS = {1, 2, 5, 10, 30, 60, 120, 300};
+  static final String[] ACTION_BUTTON_IDS = {
+    "new_file", "new_folder", "notes", "copy", "move", "refresh", "delete",
+    "trash", "term", "stats", "log", "settings"
+  };
+  static final String[] ACTION_BUTTON_LABELS = {
+    "New File", "New Folder", "Notes", "Copy", "Move", "Refresh", "Delete",
+    "Trash", "Term", "Stats", "Log", "Settings"
+  };
   static final String[] SVG_RES_NAMES = {"512", "768", "1280", "1920"};
   static final int[] SVG_RES_PX = {512, 768, 1280, 1920};
   static final String[] SVG_BG_NAMES = {"White", "Black", "None"};
@@ -109,6 +118,12 @@ final class AppSettings {
   boolean confirmOverwrite = false;
   boolean optNoConfirmTab = false;
   boolean imgCompress = false;
+  boolean mdImageCompress = true;
+  boolean showMusicArt = true;
+  boolean ramLimitOff = false;
+  int tabSaveSeconds = 2;
+  String actionBar = "";
+  String actionBarOff = "";
   boolean useCustomChrome = false;
   static final int[] CHROME_DEF_D = new int[]{
     0xFF000000, 0xFFEDEDED, 0xFF080423, 0xFF050218, 0xFF050218
@@ -209,14 +224,16 @@ final class AppSettings {
     "hideNav", "hideMarks", "hideTabs", "hideSearch",
     "hideGlob", "hideRail", "hideTerm", "hideNotes", "hideStats", "hideLog", "hidePath",
     "hideShare", "hideCopyPath", "hideCopyName", "hideInfo", "relDate", "showFolderCounts",
-    "confirmOverwrite", "optNoConfirmTab", "imgCompress", "useCustomChrome", "editorSpaces",
+    "confirmOverwrite", "optNoConfirmTab", "imgCompress", "mdImageCompress", "showMusicArt",
+    "ramLimitOff", "useCustomChrome", "editorSpaces",
     "editorLineNo", "svgGrads", "svgRgb565", "protectOn", "htmlJs", "htmlDom", "htmlZoom",
     "htmlImages", "htmlShowBar", "htmlHideBar", "htmlFileAccess", "htmlCache", "htmlWide",
     "htmlOverview", "htmlCopyAssets", "htmlClearOnOpen", "htmlHwAccel"
   };
   private static final String[] STRING_KEYS = {
     "extraTextExts", "protectExtra", "protectList", "protectHash", "htmlUaCustom", "navBar",
-    "extImg", "extAudio", "extVideo", "extArch", "extText", "extCode", "extApk", "extPdf"
+    "extImg", "extAudio", "extVideo", "extArch", "extText", "extCode", "extApk", "extPdf",
+    "actionBar", "actionBarOff"
   };
   private static final NumberRule[] NUMBER_RULES = {
     new NumberRule("sortMode", 0L, SORT_NAMES.length - 1L),
@@ -252,6 +269,7 @@ final class AppSettings {
     new NumberRule("themeStyle", 0L, THEME_STYLE_NAMES.length - 1L),
     new NumberRule("editorTabIdx", 0L, TAB_SIZES.length - 1L),
     new NumberRule("lastTab", 0L, Integer.MAX_VALUE),
+    new NumberRule("tabSaveSeconds", 1L, 300L),
     new NumberRule("svgResIdx", 0L, SVG_RES_PX.length - 1L),
     new NumberRule("svgBgIdx", 0L, SVG_BG_NAMES.length - 1L),
     new NumberRule("extOff", 0L, 4095L),
@@ -738,6 +756,12 @@ final class AppSettings {
       j.put("confirmOverwrite", confirmOverwrite);
       j.put("optNoConfirmTab", optNoConfirmTab);
       j.put("imgCompress", imgCompress);
+      j.put("mdImageCompress", mdImageCompress);
+      j.put("showMusicArt", showMusicArt);
+      j.put("ramLimitOff", ramLimitOff);
+      j.put("tabSaveSeconds", tabSaveSeconds);
+      j.put("actionBar", actionBar == null ? "" : actionBar);
+      j.put("actionBarOff", actionBarOff == null ? "" : actionBarOff);
       j.put("useCustomChrome", useCustomChrome);
       int ci;
       for (ci = 0; ci < 5; ci++) {
@@ -882,6 +906,15 @@ final class AppSettings {
     confirmOverwrite = j.optBoolean("confirmOverwrite", confirmOverwrite);
     optNoConfirmTab = j.optBoolean("optNoConfirmTab", optNoConfirmTab);
     imgCompress = j.optBoolean("imgCompress", imgCompress);
+    mdImageCompress = j.optBoolean("mdImageCompress", mdImageCompress);
+    showMusicArt = j.optBoolean("showMusicArt", showMusicArt);
+    ramLimitOff = j.optBoolean("ramLimitOff", ramLimitOff);
+    tabSaveSeconds = j.optInt("tabSaveSeconds", tabSaveSeconds);
+    if (tabSaveSeconds < 1 || tabSaveSeconds > 300) {
+      tabSaveSeconds = 2;
+    }
+    actionBar = j.optString("actionBar", actionBar);
+    actionBarOff = j.optString("actionBarOff", "");
     useCustomChrome = j.optBoolean("useCustomChrome", useCustomChrome);
     int ci;
     for (ci = 0; ci < 5; ci++) {
@@ -1021,6 +1054,12 @@ final class AppSettings {
     confirmOverwrite = false;
     optNoConfirmTab = false;
     imgCompress = false;
+    mdImageCompress = true;
+    showMusicArt = true;
+    ramLimitOff = false;
+    tabSaveSeconds = 2;
+    actionBar = "";
+    actionBarOff = "";
     useCustomChrome = false;
     System.arraycopy(CHROME_DEF_D, 0, chromeD, 0, 5);
     System.arraycopy(CHROME_DEF_L, 0, chromeL, 0, 5);
@@ -1066,6 +1105,157 @@ final class AppSettings {
     extCode = "";
     extApk = "";
     extPdf = "";
+  }
+  List<String> actionButtons() {
+    List<String> out = new ArrayList<String>();
+    if (actionBar == null || actionBar.length() == 0) {
+      int i;
+      for (i = 0; i < ACTION_BUTTON_IDS.length; i++) {
+        out.add(ACTION_BUTTON_IDS[i]);
+      }
+      return out;
+    }
+    if ("@custom".equals(actionBar)) {
+      return out;
+    }
+    String prefix = "@custom\n";
+    if (!actionBar.startsWith(prefix)) {
+      out.add(actionBar.trim());
+      return out;
+    }
+    String[] lines = actionBar.substring(prefix.length()).split("\n");
+    for (int i = 0; i < lines.length; i++) {
+      String id = lines[i].trim();
+      if (id.length() > 0) {
+        out.add(id);
+      }
+    }
+    return out;
+  }
+  List<String> disabledActionButtons() {
+    List<String> out = new ArrayList<String>();
+    if (actionBarOff == null || actionBarOff.length() == 0) {
+      return out;
+    }
+    String[] lines = actionBarOff.split("\n");
+    for (int i = 0; i < lines.length; i++) {
+      String id = lines[i].trim();
+      if (id.length() > 0) {
+        out.add(id);
+      }
+    }
+    return out;
+  }
+  boolean actionButtonEnabled(String id) {
+    return id != null && !disabledActionButtons().contains(id);
+  }
+  void setActionButtonEnabled(String id, boolean enabled) {
+    if (!knownActionButton(id)) {
+      return;
+    }
+    List<String> off = disabledActionButtons();
+    while (off.remove(id)) {}
+    if (!enabled) {
+      off.add(id);
+    }
+    setDisabledActionButtons(off);
+  }
+  private void setDisabledActionButtons(List<String> items) {
+    List<String> normalized = new ArrayList<String>();
+    if (items != null) {
+      for (int i = 0; i < items.size(); i++) {
+        String id = items.get(i) == null ? "" : items.get(i).trim();
+        if (knownActionButton(id) && !normalized.contains(id)) {
+          normalized.add(id);
+        }
+      }
+    }
+    StringBuilder sb = new StringBuilder();
+    for (int i = 0; i < normalized.size(); i++) {
+      if (i > 0) {
+        sb.append('\n');
+      }
+      sb.append(normalized.get(i));
+    }
+    actionBarOff = sb.toString();
+  }
+  void setActionButtons(List<String> items) {
+    List<String> off = disabledActionButtons();
+    StringBuilder sb = new StringBuilder("@custom");
+    if (items != null) {
+      for (int i = 0; i < items.size(); i++) {
+        String id = items.get(i);
+        if (id != null && id.trim().length() > 0) {
+          sb.append('\n').append(id.trim());
+        }
+      }
+    }
+    actionBar = sb.toString();
+    List<String> keptOff = new ArrayList<String>();
+    if (items != null) {
+      for (int i = 0; i < off.size(); i++) {
+        if (items.contains(off.get(i))) {
+          keptOff.add(off.get(i));
+        }
+      }
+    }
+    setDisabledActionButtons(keptOff);
+  }
+  void resetActionButtons() {
+    actionBar = "";
+    actionBarOff = "";
+  }
+  String actionButtonsError() {
+    if (actionBar != null && actionBar.length() > 0) {
+      if (!"@custom".equals(actionBar) && !actionBar.startsWith("@custom\n")) {
+        return "Invalid saved action-bar configuration";
+      }
+      List<String> items = actionButtons();
+      for (int i = 0; i < items.size(); i++) {
+        if (!knownActionButton(items.get(i))) {
+          return "Unknown saved action: " + items.get(i);
+        }
+        for (int j = 0; j < i; j++) {
+          if (items.get(i).equals(items.get(j))) {
+            return "Duplicate saved action: " + items.get(i);
+          }
+        }
+      }
+    }
+    if (actionBarOff != null && actionBarOff.length() > 0) {
+      String[] off = actionBarOff.split("\n");
+      List<String> seen = new ArrayList<String>();
+      for (int i = 0; i < off.length; i++) {
+        String id = off[i].trim();
+        if (id.length() == 0) {
+          continue;
+        }
+        if (!knownActionButton(id)) {
+          return "Unknown disabled action: " + id;
+        }
+        if (seen.contains(id)) {
+          return "Duplicate disabled action: " + id;
+        }
+        seen.add(id);
+      }
+    }
+    return null;
+  }
+  static boolean knownActionButton(String id) {
+    for (int i = 0; i < ACTION_BUTTON_IDS.length; i++) {
+      if (ACTION_BUTTON_IDS[i].equals(id)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  static String actionButtonLabel(String id) {
+    for (int i = 0; i < ACTION_BUTTON_IDS.length; i++) {
+      if (ACTION_BUTTON_IDS[i].equals(id)) {
+        return ACTION_BUTTON_LABELS[i];
+      }
+    }
+    return "Unknown: " + id;
   }
   static List<NavItem> defaultNav() {
     List<NavItem> out = new ArrayList<NavItem>();
@@ -1414,6 +1604,9 @@ final class AppSettings {
     }
   }
   long ramLimit(int kind) {
+    if (ramLimitOff) {
+      return safeRamBufferLimit();
+    }
     int idx = validRamSize(ramSizeIndex(kind));
     if (idx == RAM_SIZE_NAMES.length - 1) {
       return validRamSizeBytes(ramSizeCustom(kind));
@@ -1428,6 +1621,29 @@ final class AppSettings {
   }
   long incomingLimit() {
     return ramLimit(RAM_INCOMING);
+  }
+  static long availableHeapBytes() {
+    Runtime rt = Runtime.getRuntime();
+    long used = rt.totalMemory() - rt.freeMemory();
+    long available = rt.maxMemory() - used;
+    return available > 0L ? available : 0L;
+  }
+  static long safeRamBufferLimit() {
+    long limit = availableHeapBytes() / 4L;
+    if (limit < 1048576L) {
+      return 0L;
+    }
+    return Math.min(limit, 2147483639L);
+  }
+  long ramCacheLimit() {
+    if (!ramLimitOff) {
+      return RAM_SIZE_MAX;
+    }
+    long limit = Runtime.getRuntime().maxMemory() / 4L;
+    if (limit < RAM_SIZE_MAX) {
+      limit = RAM_SIZE_MAX;
+    }
+    return Math.min(limit, 2147483639L);
   }
   long openLimit() {
     if (openSize == OPEN_SIZE_NAMES.length - 1) {
@@ -1469,6 +1685,14 @@ final class AppSettings {
       return FileGlyph.TEXT;
     }
     return -1;
+  }
+  boolean openAsTextByType(String name) {
+    String ext = FileOps.ext(name == null ? "" : name);
+    int kind = mapExt(ext);
+    if (kind < 0) {
+      kind = FileGlyph.builtin(ext);
+    }
+    return kind == FileGlyph.FILE || !extGroupOn(kind);
   }
   String extCsv(int kind) {
     if (kind == FileGlyph.IMG) {
