@@ -1,3 +1,19 @@
+## 5.0.1 (73)
+
+- Android 11+ removable USB/SD browsing now requests the special `MANAGE_EXTERNAL_STORAGE` access only when a detected mounted volume cannot be listed. The empty state explains the requirement, opens the app-specific Settings page with a fallback, and refreshes the folder on return if access was granted; version name/code and target SDK are unchanged.
+- Improved USB/MicroSD discovery with removable-volume filtering, `/storage` and app-external-directory fallbacks, and Android 13 mapping from `/mnt/media_rw/<UUID>` to the public `/storage/<UUID>` path.
+- Files with extensions not assigned to a Settings file-type group, and files whose mapped type group is turned off, now open in the text editor; the Open Size limit still applies.
+- Hardened double-tap routing so both taps must target the same row; a quick tap on a different row still selects that item. Single-row selection redraws only the affected visible row and uses a cached byte total for faster multi-selection.
+- Terminal `rm` moves files and folders to Trash by default; `rm -n` permanently deletes. Terminal output is retained in a bounded 65,536-character RAM buffer (about 128 KiB of UTF-16 text) and can be cleared from Optimization.
+- File-delete confirmation uses a neutral delete prompt and an unchecked-by-default themed custom **Delete permanently** checkbox; leaving it off moves selected items to Trash.
+- Added list-row music artwork, independent local Markdown image compression, an explicitly warned RAM-limit bypass for OpenAs/Incoming/ZipOpen, and a configurable `tabs.txt` save interval.
+- Settings → Action buttons now uses themed custom checkboxes to enable or disable each configured action. Disabled actions stay listed and can be re-enabled; the options menu still reorders or removes them, and Add/Restore remain available.
+- Improved `..` navigation and immediate item selection while retaining double-tap open for files and folders.
+- Added copyable ZIP/TAR archive-check reports that validate entry data, CRCs, TAR checksums, and GZIP streams.
+- ZIP add/delete/rename/replace now build and validate the replacement in bounded RAM, refuse unsafe heap requirements, and avoid creating a disk `.tmp` file.
+- Large editor text now clears/disables Undo/Redo and hides line numbers above `HUGE_CHARS = 200000`; the editor keeps a minimum `MAX_LOAD` of 2 MiB.
+- Documented the `.dat` serialized HashMap tree, editor safeguards, RAM-only ZIP rewrite path, and new settings in README.
+
 ## 5.0.0 (72)
 
 - Settings can be searched by option and section title; search results keep their section headings.
