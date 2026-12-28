@@ -17,6 +17,16 @@ Lightweight Android file manager. Java 7, no XML layouts, no AppCompat.
 
 ---
 
+## Screenshot
+
+![Screenshot](screenshot_1.png)
+
+![Screenshot2](screenshot_2.png)
+
+![Screenshot3](screenshot_3.png)
+
+---
+
 ## Features
 
 - Browse storage, tabs, bookmarks, and search (`*` glob); single tap selects and double tap opens
